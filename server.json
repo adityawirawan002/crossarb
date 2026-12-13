@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.adityawirawan002/crossarb",
+  "description": "Polymarket vs Kalshi arbitrage & spread scanner API, MCP, and Discord/TG alerts (Base/Sol USDC).",
+  "version": "1.0.0",
+  "websiteUrl": "https://arb.monis.dpdns.org",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://arb.monis.dpdns.org/mcp"
+    }
+  ]
+}

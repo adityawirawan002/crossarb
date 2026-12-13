@@ -1,0 +1,19 @@
+{
+  "name": "crossarb",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "CrossArb — Real-time Polymarket vs Kalshi (+ Limitless Base) cross-platform arbitrage & spread scanner, Discord/Telegram push alerts, and MCP server. Zero runtime dependencies.",
+  "bin": {
+    "crossarb-mcp": "./bin/crossarb-mcp.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && NODE_OPTIONS=\"--no-network-family-autoselection --dns-result-order=ipv4first\" node --test test/crossarb.test.mjs",
+    "preview": "node scripts/serve.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

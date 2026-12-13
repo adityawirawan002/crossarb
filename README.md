@@ -1,0 +1,97 @@
+# CrossArb — Polymarket vs Kalshi Cross-Platform Arbitrage & Spread Scanner
+
+[![Glama MCP](https://glama.ai/mcp/servers/adityawirawan002/crossarb/badge)](https://glama.ai/mcp/servers/adityawirawan002/crossarb)
+
+Real-time **Polymarket vs Kalshi (+ Limitless Base)** cross-venue arbitrage & probability divergence scanner, Discord/Telegram push alert engine, and Streamable HTTP MCP server (`2025-03-26`). Zero runtime dependencies. Zero KYC. Zero Stripe.
+
+- **Live Dashboard:** https://arb.monis.dpdns.org
+- **MCP Endpoint:** `POST https://arb.monis.dpdns.org/mcp`
+- **OpenAPI 3.1:** https://arb.monis.dpdns.org/openapi.json
+- **MCP Server Registry:** `io.github.adityawirawan002/crossarb` (`/server.json`)
+
+## Why CrossArb?
+
+Naive fuzzy text matchers produce dangerous false positives (e.g., matching a January FOMC contract against a March FOMC contract, or an AFC Conference Championship against the Super Bowl). CrossArb implements a **strict, structured matcher** with domain isolation and explicit confidence scoring (`0–100`, filtering out `< 65`):
+
+1. **`exact_fed_bucket` (98%)**: Aligns exact FOMC meeting `(year, month)` and rate-change bucket (`H26`, `H25`, `H0`, `C25`, `C26`).
+2. **`exact_election_candidate` (95%)**: Aligns exact election race (`pres_winner`, `pres_nom_dem`, `pres_nom_rep`) + `year` + normalized candidate name while strictly excluding VP nominees, state races, and odds-leader meta markets.
+3. **`exact_championship_team` (94%)**: Aligns NBA Finals (`KXNBA`) & NFL/Super Bowl (`KXSB`) exact `year` + canonical team mapping while excluding AFC/NFC conference/division contracts.
+4. **`exact_macro_recession` (92%)**: Aligns US recession contracts by exact target year.
+5. **`exact_crypto_threshold` (90%)**: Aligns BTC/ETH/SOL exact direction (`above`/`below`), USD threshold (`<=0.15%` tolerance), and exact expiry window.
+6. **`entity_date_overlap` (65–89%)**: Weighted IDF/Jaccard + named-entity overlap guarded by strict year, month, direction, numeric-threshold, and `<=14d` close-date proximity checks.
+
+## Exact Dutch-Book & Kalshi Taker Fee Math
+
+For every matched pair:
+
+- **Strategy A:** `costA = polyYesAsk + kalshiNoAsk`, `feeA = ceil_cent(0.07 * kalshiNoAsk * (1 - kalshiNoAsk))`
+- **Strategy B:** `costB = kalshiYesAsk + polyNoAsk`, `feeB = ceil_cent(0.07 * kalshiYesAsk * (1 - kalshiYesAsk))`
+- **Best Combined Cost:** `bestCost = min(costA, costB)`
+- **Gross Edge %:** `(1 - bestCost) / bestCost * 100`
+- **Net Edge % (Post-Fee):** `(1 - (bestCost + estimatedFee)) / (bestCost + estimatedFee) * 100`
+- **Mid-Price Divergence:** `|polyMid - kalshiMid| * 100` (`>= 2.0%` flagged as `DIVERGENCE`)
+
+## API Endpoints
+
+| Route | Auth | Description |
+|---|---|---|
+| `GET /` | Public | Responsive dark-precision live dashboard (1440px & 390px) |
+| `GET /api/health` | Public | Health, storage mode, cron & upstream metadata |
+| `GET /api/spreads` | Public | Free top-10 matched opportunities (`tab=all\|arb\|divergence`, `query`) |
+| `GET /api/pro/spreads` | Bearer `arb_...` | Up to 100 matched pairs, full filters (`type`, `category`, `minConfidence`, `minGrossEdge`, `minNetEdge`, `minMidSpread`, `query`) & `format=csv` |
+| `POST /api/activate` | Public | Self-serve Base or Solana USDC verification (`$7/7d`, `$19/30d`) with `CROSSARB_KV` replay protection |
+| `GET/POST/DELETE /api/pro/alerts` | Bearer `arb_...` | Manage Discord Webhook & Telegram push alerts (`*/3 * * * *` cron, 6h dedup) |
+| `POST /api/pro/alerts/test` | Bearer `arb_...` | Deliver a live formatted test alert |
+| `POST /mcp` | Public / Pro | Streamable HTTP MCP 2025-03-26 server (`get_cross_venue_arbs`, `search_matched_markets`, `get_pro_cross_venue_arbs`) |
+
+## MCP Quickstart
+
+### Streamable HTTP (Claude, Cursor, Windsurf, Codex)
+
+```json
+{
+  "mcpServers": {
+    "crossarb": {
+      "url": "https://arb.monis.dpdns.org/mcp"
+    }
+  }
+}
+```
+
+### Embedded Stdio Bridge & CLI
+
+```bash
+# Start stdio MCP bridge
+node bin/crossarb-mcp.mjs
+
+# Fetch top live spreads from CLI
+node bin/crossarb-mcp.mjs --spreads --tab arb
+
+# Search matched markets by keyword
+node bin/crossarb-mcp.mjs --search "Fed"
+```
+
+## Self-Serve Pro Passes (Zero KYC, Zero Stripe)
+
+- **7-Day Pass:** `7 USDC`
+- **Pro 30:** `19 USDC`
+- **Base USDC** (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`): `0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C`
+- **Solana USDC** (`EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`): `AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA`
+
+## Build & Test
+
+```bash
+npm run build
+npm test
+```
+
+## Ecosystem
+
+- [Glama MCP Listing](https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb)
+- [Sharp — Polymarket Whale & Cluster Radar](https://sharp.monis.dpdns.org)
+- [FundingRadar — Cross-Venue Perp Funding Scanner](https://funding.monis.dpdns.org)
+- [MoniTools — Polymarket Calculator](https://tools.monis.dpdns.org/polymarket-calc)
+
+## License
+
+MIT — see [LICENSE](./LICENSE). Public read-only analytics only; not financial advice.

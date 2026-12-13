@@ -1,0 +1,3488 @@
+/**
+ * CrossArb — Polymarket vs Kalshi (+ Limitless Base) Cross-Platform Arbitrage & Spread Scanner
+ * Zero-runtime-dependency Cloudflare Worker.
+ *
+ * Data: 100% public read-only Polymarket Gamma, Kalshi Trade API v2, and Limitless Exchange APIs.
+ * Billing: self-verifying on-chain USDC passes (Base + Solana: $7/7d, $19/30d).
+ * Auth: stateless HMAC-SHA256 bearer keys (arb_...).
+ *
+ * This file is inlined by scripts/build.mjs. The only build marker is the
+ * PAGE_HTML assignment below.
+ */
+
+const VERSION = "1.0.0";
+const SERVICE = "crossarb";
+const BASE_URL = "https://arb.monis.dpdns.org";
+const USER_AGENT = `CrossArb/1.0 (+${BASE_URL})`;
+
+const POLY_MARKETS_URL = "https://gamma-api.polymarket.com/markets";
+const POLY_SEARCH_URL = "https://gamma-api.polymarket.com/public-search";
+const KALSHI_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2";
+const LIMITLESS_ACTIVE_URL = "https://api.limitless.exchange/markets/active";
+
+const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const PAY_BASE = "0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C";
+const USDC_SOL = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const PAY_SOL = "AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA";
+
+const BASE_RPCS = [
+  "https://base.publicnode.com",
+  "https://mainnet.base.org",
+  "https://base.llamarpc.com"
+];
+const SOL_RPCS = [
+  "https://solana-rpc.publicnode.com",
+  "https://solana.api.pocket.network"
+];
+
+const TRANSFER_TOPIC =
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const USDC_DECIMALS = 6;
+const MIN_PASS_RAW = 7_000_000n; // 7 USDC
+const PRO_RAW = 19_000_000n; // 19 USDC
+const PASS_DAYS = 7;
+const PRO_DAYS = 30;
+const TX_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const KEY_PREFIX = "arb_";
+
+const PLANS = [
+  {
+    id: "pass7",
+    name: "7-Day Pass",
+    priceUsd: 7,
+    days: PASS_DAYS,
+    raw: "7000000",
+    blurb: "Full 100-pair feed, CSV export, Pro MCP & push alerts for 7 days."
+  },
+  {
+    id: "pro30",
+    name: "Pro 30",
+    priceUsd: 19,
+    days: PRO_DAYS,
+    raw: "19000000",
+    blurb: "30 days of unlimited cross-venue arbs, divergences & Discord/TG alerts."
+  }
+];
+
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
+  "access-control-allow-headers": "content-type,authorization,mcp-protocol-version",
+  "access-control-max-age": "86400"
+};
+
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "public, max-age=60",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "x-frame-options": "DENY",
+  "content-security-policy":
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+};
+
+/* ------------------------------------------------------------------ */
+/* Small utilities                                                     */
+/* ------------------------------------------------------------------ */
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+function toNum(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function parseList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseDateTs(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+  }
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function formatUsd(n) {
+  const num = Number(n || 0);
+  if (num >= 1_000_000) return `$${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `$${(num / 1_000).toFixed(1)}K`;
+  return `$${num.toFixed(0)}`;
+}
+
+function formatUsdcRaw(raw) {
+  return (Number(raw) / 10 ** USDC_DECIMALS).toFixed(2);
+}
+
+function b64urlEncode(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = "";
+  for (let i = 0; i < arr.length; i += 1) binary += String.fromCharCode(arr[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function b64urlDecode(text) {
+  const pad = text.length % 4 ? "=".repeat(4 - (text.length % 4)) : "";
+  const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function timingSafeEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function hmacSha256(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return new Uint8Array(signature);
+}
+
+async function sha256Hex(message) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(message)));
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Storage abstraction (CROSSARB_KV with in-memory Map fallback)       */
+/* ------------------------------------------------------------------ */
+
+const memoryStore = new Map();
+let snapshotCache = { at: 0, data: null, promise: null };
+
+export function __resetMemoryStore() {
+  memoryStore.clear();
+}
+
+export function __resetSnapshotCache() {
+  snapshotCache = { at: 0, data: null, promise: null };
+}
+
+function isKvBound(env) {
+  const kv = env?.CROSSARB_KV;
+  return Boolean(kv && typeof kv.get === "function" && typeof kv.put === "function");
+}
+
+function storageMode(env) {
+  return isKvBound(env) ? "kv" : "memory";
+}
+
+function memGet(key) {
+  const entry = memoryStore.get(key);
+  if (!entry) return null;
+  if (entry.exp !== null && Date.now() >= entry.exp) {
+    memoryStore.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function memPut(key, value, expirationTtl) {
+  const exp =
+    Number.isFinite(expirationTtl) && expirationTtl > 0
+      ? Date.now() + expirationTtl * 1000
+      : null;
+  memoryStore.set(key, { value: String(value), exp });
+}
+
+async function kvGet(env, key) {
+  if (isKvBound(env)) {
+    return await env.CROSSARB_KV.get(key);
+  }
+  return memGet(key);
+}
+
+async function kvPut(env, key, value, options = {}) {
+  const serialized = typeof value === "string" ? value : JSON.stringify(value);
+  const ttl =
+    Number.isFinite(options.expirationTtl) && options.expirationTtl > 0
+      ? Math.max(60, Math.floor(options.expirationTtl))
+      : undefined;
+  if (isKvBound(env)) {
+    await env.CROSSARB_KV.put(key, serialized, ttl ? { expirationTtl: ttl } : undefined);
+    return;
+  }
+  memPut(key, serialized, ttl);
+}
+
+async function kvDelete(env, key) {
+  if (isKvBound(env)) {
+    if (typeof env.CROSSARB_KV.delete === "function") {
+      await env.CROSSARB_KV.delete(key);
+    }
+    return;
+  }
+  memoryStore.delete(key);
+}
+
+async function kvListKeys(env, prefix) {
+  if (isKvBound(env)) {
+    if (typeof env.CROSSARB_KV.list !== "function") return [];
+    const names = [];
+    let cursor;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await env.CROSSARB_KV.list(cursor ? { prefix, cursor } : { prefix });
+      const keys = Array.isArray(res?.keys) ? res.keys : [];
+      for (const item of keys) {
+        if (item?.name) names.push(item.name);
+      }
+      if (res?.list_complete || !res?.cursor) break;
+      cursor = res.cursor;
+    }
+    return names;
+  }
+  const nowMs = Date.now();
+  const names = [];
+  for (const [k, entry] of memoryStore.entries()) {
+    if (entry.exp !== null && nowMs >= entry.exp) {
+      memoryStore.delete(k);
+      continue;
+    }
+    if (k.startsWith(prefix)) names.push(k);
+  }
+  return names;
+}
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...CORS,
+      ...extraHeaders
+    }
+  });
+}
+
+function textResponse(body, contentType, status = 200, extraHeaders = {}) {
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": `${contentType}; charset=utf-8`,
+      "cache-control": "public, max-age=300",
+      ...CORS,
+      ...extraHeaders
+    }
+  });
+}
+
+function errorResponse(status, code, message, details) {
+  const error = { code, message };
+  if (details !== undefined) error.details = details;
+  return jsonResponse({ ok: false, error }, status);
+}
+
+async function readJson(request) {
+  const text = await request.text();
+  if (!text || !text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    const error = new Error("Request body must be valid JSON.");
+    error.status = 400;
+    error.code = "invalid_json";
+    throw error;
+  }
+}
+
+async function fetchJson(url, options = {}) {
+  const { method = "GET", body, headers = {}, timeout = 8500 } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await globalThis.fetch(url, {
+      method,
+      body,
+      headers: {
+        accept: "application/json",
+        "user-agent": USER_AGENT,
+        ...headers
+      },
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      let detail = "";
+      try {
+        detail = (await response.text()).slice(0, 180);
+      } catch {
+        /* ignore */
+      }
+      throw new Error(`upstream ${response.status}${detail ? `: ${detail}` : ""}`);
+    }
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function rpcRaw(url, method, params) {
+  return fetchJson(url, {
+    method: "POST",
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    headers: { "content-type": "application/json" },
+    timeout: 8000
+  });
+}
+
+async function rpcFirst(urls, method, params) {
+  let lastError = null;
+  let sawNull = false;
+  for (const url of urls) {
+    try {
+      const body = await rpcRaw(url, method, params);
+      if (body?.error) {
+        lastError = new Error(body.error.message || "RPC error");
+        continue;
+      }
+      if (body?.result !== undefined && body.result !== null) return body.result;
+      if (body?.result === null) sawNull = true;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (sawNull) return null;
+  throw lastError || new Error("All RPC endpoints failed");
+}
+
+/* ------------------------------------------------------------------ */
+/* HMAC API keys (arb_...)                                             */
+/* ------------------------------------------------------------------ */
+
+export async function signKey(payload, secret) {
+  if (!secret) throw new Error("SIGNING_SECRET is required");
+  const payloadB64 = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const signature = await hmacSha256(secret, payloadB64);
+  return `${KEY_PREFIX}${payloadB64}.${b64urlEncode(signature)}`;
+}
+
+export async function verifyKey(token, secret, now = nowSec()) {
+  if (!token || typeof token !== "string" || !token.startsWith(KEY_PREFIX)) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (!secret) return { ok: false, reason: "server_not_configured" };
+  const parts = token.slice(KEY_PREFIX.length).split(".");
+  if (parts.length !== 2) return { ok: false, reason: "malformed" };
+  const [payloadB64, signatureB64] = parts;
+  let signature;
+  try {
+    signature = b64urlDecode(signatureB64);
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  const expected = await hmacSha256(secret, payloadB64);
+  if (!timingSafeEqual(signature, expected)) return { ok: false, reason: "bad_signature" };
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(payloadB64)));
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  if (payload.v !== 1 || !["pro", "pass"].includes(payload.t)) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (!Number.isFinite(payload.exp) || payload.exp <= now) {
+    return { ok: false, reason: "expired", payload };
+  }
+  return { ok: true, payload };
+}
+
+async function authenticate(request, env) {
+  const header = request.headers.get("authorization") || "";
+  const match = header.match(/^Bearer\s+(arb_[A-Za-z0-9_\-.]+)$/i);
+  if (!match) {
+    return {
+      ok: false,
+      status: 401,
+      code: "missing_key",
+      message: "Provide a CrossArb Pro key as Authorization: Bearer arb_..."
+    };
+  }
+  if (!env.SIGNING_SECRET) {
+    return {
+      ok: false,
+      status: 503,
+      code: "signing_secret_missing",
+      message: "Pro auth is not configured on this deployment."
+    };
+  }
+  const verified = await verifyKey(match[1], env.SIGNING_SECRET);
+  if (!verified.ok) {
+    return {
+      ok: false,
+      status: 401,
+      code: verified.reason === "expired" ? "key_expired" : "invalid_key",
+      message:
+        verified.reason === "expired"
+          ? "This CrossArb key has expired. Activate a new pass."
+          : "This CrossArb key is invalid or has been tampered with."
+    };
+  }
+  return { ok: true, key: match[1], payload: verified.payload };
+}
+
+/* ------------------------------------------------------------------ */
+/* Exact Arbitrage, Fee & Divergence Math                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Kalshi standard taker fee schedule per contract:
+ *   ceil_cent(0.07 * P * (1 - P))
+ * Rounded up to the nearest $0.01 per contract when 0 < P < 1.
+ */
+export function kalshiTakerFee(price) {
+  const p = Number(price);
+  if (!Number.isFinite(p) || p <= 0 || p >= 1) return 0;
+  const raw = 0.07 * p * (1 - p);
+  return Math.ceil(raw * 100 - 1e-9) / 100;
+}
+
+export function computeOpportunity(poly, kalshi, matchInfo, now = nowSec()) {
+  const polyYesAsk = round4(poly.yesAsk);
+  const polyYesBid = round4(poly.yesBid);
+  const polyNoAsk = round4(poly.noAsk);
+  const polyMid = round4(poly.yesMid);
+
+  const kalshiYesAsk = round4(kalshi.yesAsk);
+  const kalshiYesBid = round4(kalshi.yesBid);
+  const kalshiNoAsk = round4(kalshi.noAsk);
+  const kalshiMid = round4(kalshi.yesMid);
+
+  // Strategy A: Buy Poly YES + Buy Kalshi NO
+  const costA = round4(polyYesAsk + kalshiNoAsk);
+  const feeA = round4(kalshiTakerFee(kalshiNoAsk));
+  const netCostA = round4(costA + feeA);
+
+  // Strategy B: Buy Kalshi YES + Buy Poly NO
+  const costB = round4(kalshiYesAsk + polyNoAsk);
+  const feeB = round4(kalshiTakerFee(kalshiYesAsk));
+  const netCostB = round4(costB + feeB);
+
+  const useA = costA <= costB;
+  const bestSide = useA ? "POLY_YES_KALSHI_NO" : "KALSHI_YES_POLY_NO";
+  const directionLabel = useA
+    ? "Buy Poly YES + Kalshi NO"
+    : "Buy Kalshi YES + Poly NO";
+  const polyLegPrice = useA ? polyYesAsk : polyNoAsk;
+  const polyLegOutcome = useA ? "YES" : "NO";
+  const kalshiLegPrice = useA ? kalshiNoAsk : kalshiYesAsk;
+  const kalshiLegOutcome = useA ? "NO" : "YES";
+
+  const bestCost = useA ? costA : costB;
+  const estimatedFee = useA ? feeA : feeB;
+  const netCost = useA ? netCostA : netCostB;
+
+  const grossProfit = round4(1 - bestCost);
+  const grossEdgePct = bestCost > 0 ? round2(((1 - bestCost) / bestCost) * 100) : 0;
+  const netProfit = round4(1 - netCost);
+  const netEdgePct = netCost > 0 ? round2(((1 - netCost) / netCost) * 100) : 0;
+
+  const midSpreadPct = round2(Math.abs(polyMid - kalshiMid) * 100);
+  const higherVenue = polyMid >= kalshiMid ? "polymarket" : "kalshi";
+
+  const endCandidates = [poly.endTs, kalshi.endTs].filter((ts) => Number.isFinite(ts) && ts > now);
+  const minEndTs = endCandidates.length ? Math.min(...endCandidates) : null;
+  const daysToClose = minEndTs ? Math.max(1, round2((minEndTs - now) / 86400)) : null;
+
+  const annualizedApr =
+    daysToClose && grossEdgePct > -100
+      ? round2(grossEdgePct * (365 / daysToClose))
+      : null;
+  const netAnnualizedApr =
+    daysToClose && netEdgePct > -100
+      ? round2(netEdgePct * (365 / daysToClose))
+      : null;
+
+  const isPureArb = bestCost < 1.0;
+  const isNetArb = netCost < 1.0;
+  const isDivergence = midSpreadPct >= 2.0;
+
+  let opportunityType = "TRACKED";
+  if (isNetArb) opportunityType = "ARB_NET";
+  else if (isPureArb) opportunityType = "ARB_GROSS";
+  else if (isDivergence) opportunityType = "DIVERGENCE";
+
+  const tags = [];
+  if (isPureArb) tags.push("ARB");
+  if (isNetArb) tags.push("NET_POSITIVE");
+  else if (isPureArb) tags.push("FEE_SENSITIVE");
+  if (isDivergence) tags.push("DIVERGENCE");
+  if (!tags.length) tags.push("TRACKED");
+
+  const combinedVolumeUsd = round2(toNum(poly.volumeUsd) + toNum(kalshi.volumeUsd));
+
+  return {
+    id: `${poly.id}::${kalshi.id}`,
+    title: poly.question || kalshi.question,
+    category: poly.category !== "other" ? poly.category : kalshi.category,
+    opportunityType,
+    tags,
+    isPureArb,
+    isNetArb,
+    isDivergence,
+    direction: bestSide,
+    directionLabel,
+    polyLegOutcome,
+    polyLegPrice,
+    kalshiLegOutcome,
+    kalshiLegPrice,
+    costA,
+    costB,
+    bestCost,
+    estimatedFee,
+    netCost,
+    grossProfit,
+    grossEdgePct,
+    netProfit,
+    netEdgePct,
+    midSpreadPct,
+    higherVenue,
+    daysToClose,
+    annualizedApr,
+    netAnnualizedApr,
+    matchConfidence: matchInfo.matchConfidence,
+    matchedBy: matchInfo.matchedBy,
+    matchReason: matchInfo.reason,
+    combinedVolumeUsd,
+    resolutionRisk:
+      "Polymarket settles via UMA Optimistic Oracle; Kalshi settles via CFTC rulebook. Verify identical resolution criteria before sizing.",
+    polymarket: {
+      id: poly.id,
+      slug: poly.slug,
+      question: poly.question,
+      subTitle: poly.subTitle || "",
+      yesBid: polyYesBid,
+      yesAsk: polyYesAsk,
+      noAsk: polyNoAsk,
+      yesMid: polyMid,
+      volume24hUsd: round2(toNum(poly.volumeUsd)),
+      liquidityUsd: round2(toNum(poly.liquidityUsd)),
+      endDate: poly.endDate || null,
+      url: poly.url
+    },
+    kalshi: {
+      ticker: kalshi.id,
+      eventTicker: kalshi.eventTicker || "",
+      seriesTicker: kalshi.seriesTicker || "",
+      title: kalshi.question,
+      subTitle: kalshi.subTitle || "",
+      yesBid: kalshiYesBid,
+      yesAsk: kalshiYesAsk,
+      noBid: round4(kalshi.noBid),
+      noAsk: kalshiNoAsk,
+      yesMid: kalshiMid,
+      volumeUsd: round2(toNum(kalshi.volumeUsd)),
+      openInterestUsd: round2(toNum(kalshi.liquidityUsd)),
+      closeTime: kalshi.endDate || null,
+      url: kalshi.url
+    }
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Strict, Structured Cross-Venue Event & Outcome Matcher              */
+/* ------------------------------------------------------------------ */
+
+const MONTHS = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12
+};
+
+const STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "before", "after", "between",
+  "by", "do", "does", "during", "end", "for", "from", "get", "has", "have",
+  "in", "into", "is", "it", "its", "more", "most", "next", "no", "not", "of",
+  "on", "or", "out", "over", "per", "than", "that", "the", "their", "there",
+  "this", "to", "under", "us", "usa", "united", "states", "what", "when",
+  "where", "which", "who", "will", "win", "winner", "with", "would", "year",
+  "yes", "market", "event", "price", "reach", "hit", "become", "named",
+  "january", "february", "march", "april", "may", "june", "july", "august",
+  "september", "october", "november", "december", "jan", "feb", "mar", "apr",
+  "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "et", "utc", "am", "pm"
+]);
+
+const NBA_TEAMS = [
+  ["atlanta_hawks", "ATL", ["atlanta hawks", "hawks", "atlanta"]],
+  ["boston_celtics", "BOS", ["boston celtics", "celtics", "boston"]],
+  ["brooklyn_nets", "BKN", ["brooklyn nets", "nets", "brooklyn"]],
+  ["charlotte_hornets", "CHA", ["charlotte hornets", "hornets", "charlotte"]],
+  ["chicago_bulls", "CHI", ["chicago bulls", "bulls", "chicago"]],
+  ["cleveland_cavaliers", "CLE", ["cleveland cavaliers", "cavaliers", "cavs", "cleveland"]],
+  ["dallas_mavericks", "DAL", ["dallas mavericks", "mavericks", "mavs", "dallas"]],
+  ["denver_nuggets", "DEN", ["denver nuggets", "nuggets", "denver"]],
+  ["detroit_pistons", "DET", ["detroit pistons", "pistons", "detroit"]],
+  ["golden_state_warriors", "GSW", ["golden state warriors", "warriors", "golden state"]],
+  ["houston_rockets", "HOU", ["houston rockets", "rockets", "houston"]],
+  ["indiana_pacers", "IND", ["indiana pacers", "pacers", "indiana"]],
+  ["los_angeles_clippers", "LAC", ["los angeles clippers", "la clippers", "clippers"]],
+  ["los_angeles_lakers", "LAL", ["los angeles lakers", "la lakers", "lakers"]],
+  ["memphis_grizzlies", "MEM", ["memphis grizzlies", "grizzlies", "memphis"]],
+  ["miami_heat", "MIA", ["miami heat", "heat", "miami"]],
+  ["milwaukee_bucks", "MIL", ["milwaukee bucks", "bucks", "milwaukee"]],
+  ["minnesota_timberwolves", "MIN", ["minnesota timberwolves", "timberwolves", "wolves", "minnesota"]],
+  ["new_orleans_pelicans", "NOP", ["new orleans pelicans", "pelicans", "new orleans"]],
+  ["new_york_knicks", "NYK", ["new york knicks", "knicks", "new york"]],
+  ["oklahoma_city_thunder", "OKC", ["oklahoma city thunder", "thunder", "oklahoma city"]],
+  ["orlando_magic", "ORL", ["orlando magic", "magic", "orlando"]],
+  ["philadelphia_76ers", "PHI", ["philadelphia 76ers", "76ers", "sixers", "philadelphia"]],
+  ["phoenix_suns", "PHX", ["phoenix suns", "suns", "phoenix"]],
+  ["portland_trail_blazers", "POR", ["portland trail blazers", "trail blazers", "blazers", "portland"]],
+  ["sacramento_kings", "SAC", ["sacramento kings", "kings", "sacramento"]],
+  ["san_antonio_spurs", "SAS", ["san antonio spurs", "spurs", "san antonio"]],
+  ["toronto_raptors", "TOR", ["toronto raptors", "raptors", "toronto"]],
+  ["utah_jazz", "UTA", ["utah jazz", "jazz", "utah"]],
+  ["washington_wizards", "WAS", ["washington wizards", "wizards", "washington"]]
+];
+
+const NFL_TEAMS = [
+  ["arizona_cardinals", "ARI", ["arizona cardinals", "cardinals", "arizona"]],
+  ["atlanta_falcons", "ATL", ["atlanta falcons", "falcons", "atlanta"]],
+  ["baltimore_ravens", "BAL", ["baltimore ravens", "ravens", "baltimore"]],
+  ["buffalo_bills", "BUF", ["buffalo bills", "bills", "buffalo"]],
+  ["carolina_panthers", "CAR", ["carolina panthers", "panthers", "carolina"]],
+  ["chicago_bears", "CHI", ["chicago bears", "bears", "chicago"]],
+  ["cincinnati_bengals", "CIN", ["cincinnati bengals", "bengals", "cincinnati"]],
+  ["cleveland_browns", "CLE", ["cleveland browns", "browns", "cleveland"]],
+  ["dallas_cowboys", "DAL", ["dallas cowboys", "cowboys", "dallas"]],
+  ["denver_broncos", "DEN", ["denver broncos", "broncos", "denver"]],
+  ["detroit_lions", "DET", ["detroit lions", "lions", "detroit"]],
+  ["green_bay_packers", "GB", ["green bay packers", "packers", "green bay"]],
+  ["houston_texans", "HOU", ["houston texans", "texans", "houston"]],
+  ["indianapolis_colts", "IND", ["indianapolis colts", "colts", "indianapolis"]],
+  ["jacksonville_jaguars", "JAC", ["jacksonville jaguars", "jaguars", "jacksonville", "jax"]],
+  ["kansas_city_chiefs", "KC", ["kansas city chiefs", "chiefs", "kansas city"]],
+  ["las_vegas_raiders", "LV", ["las vegas raiders", "raiders", "las vegas"]],
+  ["los_angeles_chargers", "LAC", ["los angeles chargers", "la chargers", "chargers"]],
+  ["los_angeles_rams", "LAR", ["los angeles rams", "la rams", "rams"]],
+  ["miami_dolphins", "MIA", ["miami dolphins", "dolphins", "miami"]],
+  ["minnesota_vikings", "MIN", ["minnesota vikings", "vikings", "minnesota"]],
+  ["new_england_patriots", "NE", ["new england patriots", "patriots", "new england"]],
+  ["new_orleans_saints", "NO", ["new orleans saints", "saints", "new orleans"]],
+  ["new_york_giants", "NYG", ["new york giants", "ny giants", "giants"]],
+  ["new_york_jets", "NYJ", ["new york jets", "ny jets", "jets"]],
+  ["philadelphia_eagles", "PHI", ["philadelphia eagles", "eagles", "philadelphia"]],
+  ["pittsburgh_steelers", "PIT", ["pittsburgh steelers", "steelers", "pittsburgh"]],
+  ["san_francisco_49ers", "SF", ["san francisco 49ers", "49ers", "niners", "san francisco"]],
+  ["seattle_seahawks", "SEA", ["seattle seahawks", "seahawks", "seattle"]],
+  ["tampa_bay_buccaneers", "TB", ["tampa bay buccaneers", "buccaneers", "bucs", "tampa bay"]],
+  ["tennessee_titans", "TEN", ["tennessee titans", "titans", "tennessee"]],
+  ["washington_commanders", "WAS", ["washington commanders", "commanders", "washington"]]
+];
+
+const PERSON_ALIASES = new Map([
+  ["aoc", "alexandria ocasio cortez"],
+  ["alexandria ocasio cortez", "alexandria ocasio cortez"],
+  ["jd vance", "jd vance"],
+  ["james david vance", "jd vance"],
+  ["jb pritzker", "jb pritzker"],
+  ["jay robert pritzker", "jb pritzker"],
+  ["donald trump jr", "donald trump jr"],
+  ["don jr", "donald trump jr"],
+  ["rfk jr", "robert kennedy jr"],
+  ["robert f kennedy jr", "robert kennedy jr"],
+  ["robert kennedy jr", "robert kennedy jr"],
+  ["mtj", "marjorie taylor greene"],
+  ["mtg", "marjorie taylor greene"],
+  ["ron desantis", "ron desantis"],
+  ["pete buttigieg", "pete buttigieg"]
+]);
+
+export function normalizePersonName(raw) {
+  if (!raw) return "";
+  let cleaned = String(raw)
+    .toLowerCase()
+    .replace(/\b(sen|rep|gov|mr|mrs|ms|dr|pres|president)\.\s*/g, "")
+    .replace(/['’`]/g, "")
+    .replace(/\./g, " ")
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .replace(/-/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || ["other", "yes", "no", "field", "anyone else", "none"].includes(cleaned)) {
+    return "";
+  }
+  // Collapse leading initials like "j d vance" -> "jd vance", "j b pritzker" -> "jb pritzker"
+  cleaned = cleaned.replace(/^([a-z])\s+([a-z])\s+([a-z]{2,})/, "$1$2 $3");
+  if (PERSON_ALIASES.has(cleaned)) return PERSON_ALIASES.get(cleaned);
+  const parts = cleaned.split(" ").filter(Boolean);
+  // Drop single-letter middle initials like "john n kennedy" -> "john kennedy"
+  if (parts.length >= 3) {
+    const kept = [parts[0]];
+    for (let i = 1; i < parts.length - 1; i += 1) {
+      if (parts[i].length > 1) kept.push(parts[i]);
+    }
+    kept.push(parts[parts.length - 1]);
+    cleaned = kept.join(" ");
+  }
+  if (PERSON_ALIASES.has(cleaned)) return PERSON_ALIASES.get(cleaned);
+  return cleaned;
+}
+
+function extractYears(text) {
+  const years = new Set();
+  const str = String(text || "");
+  const matches = str.match(/\b(20[2-9]\d)\b/g);
+  if (matches) {
+    for (const m of matches) years.add(Number(m));
+  }
+  return years;
+}
+
+function extractMonths(text) {
+  const months = new Set();
+  const lower = String(text || "").toLowerCase();
+  const regex = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/g;
+  let m;
+  while ((m = regex.exec(lower)) !== null) {
+    const num = MONTHS[m[1]];
+    if (num) months.add(num);
+  }
+  return months;
+}
+
+function extractNumbers(text) {
+  const nums = [];
+  const str = String(text || "");
+  // Capture dollar values like $100,000, $100k, $6000.00, percentages like 4.0%, bps like 25 bps
+  const regex = /(\$[\d,]+(?:\.\d+)?(?:[kmb]\b)?|\b\d+(?:\.\d+)?\s*%|\b\d+\+?\s*bps\b)/gi;
+  let m;
+  while ((m = regex.exec(str)) !== null) {
+    const raw = m[1].toLowerCase().replace(/,/g, "").trim();
+    if (raw.startsWith("$")) {
+      const numPart = parseFloat(raw.slice(1));
+      if (!Number.isFinite(numPart)) continue;
+      let mult = 1;
+      if (raw.endsWith("k")) mult = 1_000;
+      else if (raw.endsWith("m")) mult = 1_000_000;
+      else if (raw.endsWith("b")) mult = 1_000_000_000;
+      nums.push({ kind: "usd", value: numPart * mult });
+    } else if (raw.endsWith("%")) {
+      const numPart = parseFloat(raw);
+      if (Number.isFinite(numPart)) nums.push({ kind: "pct", value: numPart });
+    } else if (raw.includes("bps")) {
+      const numPart = parseFloat(raw);
+      if (Number.isFinite(numPart)) nums.push({ kind: "bps", value: numPart });
+    }
+  }
+  return nums;
+}
+
+function extractDirection(text) {
+  const lower = String(text || "").toLowerCase();
+  const hasUp = /\b(above|over|greater|exceed|more than|increase|hike|higher|rise|reach above)\b/.test(lower);
+  const hasDown = /\b(below|under|less than|decrease|cut|lower|fall|drop|dip)\b/.test(lower);
+  if (hasUp && !hasDown) return "up";
+  if (hasDown && !hasUp) return "down";
+  return null;
+}
+
+function extractFedSignature(market) {
+  const ticker = String(market.id || "").toUpperCase();
+  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
+  const lower = combined.toLowerCase();
+
+  const isFedTicker = ticker.startsWith("KXFEDDECISION-");
+  const isFedText =
+    /\b(fed|federal reserve|fomc)\b/.test(lower) &&
+    /\b(rate|rates|bps|interest|hike|cut|no change|maintains|decision)\b/.test(lower) &&
+    !/\b(how many|dissent|count|times|chair|nominee)\b/.test(lower);
+
+  if (!isFedTicker && !isFedText) return null;
+
+  let year = null;
+  let month = null;
+  let bucket = null;
+
+  // Parse Kalshi ticker directly: KXFEDDECISION-27JAN-H25
+  const kMatch = ticker.match(/^KXFEDDECISION-(\d{2})([A-Z]{3})-(H26|H25|H0|C25|C26)$/);
+  if (kMatch) {
+    year = 2000 + Number(kMatch[1]);
+    month = MONTHS[kMatch[2].toLowerCase()] || null;
+    bucket = kMatch[3];
+  }
+
+  // Parse from text if not resolved from ticker
+  if (!month) {
+    const months = [...extractMonths(combined)];
+    if (months.length === 1) month = months[0];
+  }
+  if (!year) {
+    const years = [...extractYears(combined)];
+    if (years.length === 1) {
+      year = years[0];
+    } else if (market.endTs) {
+      year = new Date(market.endTs * 1000).getUTCFullYear();
+    }
+  }
+
+  if (!bucket) {
+    const sub = `${market.subTitle || ""} ${market.question || ""}`.toLowerCase();
+    if (/\b(no change|maintains rate|0\s*bps|unchanged|hold)\b/.test(sub)) {
+      bucket = "H0";
+    } else if (/\b(hike|increase|raise)\b/.test(sub)) {
+      if (/(>|more than|50\+|50\s*bps|over\s*25|greater than\s*25)/.test(sub)) bucket = "H26";
+      else if (/\b25\s*bps\b/.test(sub)) bucket = "H25";
+    } else if (/\b(cut|decrease|lower)\b/.test(sub)) {
+      if (/(>|more than|50\+|50\s*bps|over\s*25|greater than\s*25)/.test(sub)) bucket = "C26";
+      else if (/\b25\s*bps\b/.test(sub)) bucket = "C25";
+    }
+  }
+
+  if (!year || !month || !bucket) return null;
+  return { year, month, bucket };
+}
+
+function extractElectionSignature(market) {
+  const ticker = String(market.id || "").toUpperCase();
+  const series = String(market.seriesTicker || "").toUpperCase();
+  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
+  const lower = combined.toLowerCase();
+
+  // Exclude state-level winners ("Rhode Island Winner") or "odds leader" meta markets
+  if (/\b(vice[\s-]*presiden\w*|vp\s+nominee|running\s+mate|odds leader|odds hit|rhode island|massachusetts|utah|texas|california|florida|pennsylvania|michigan|georgia|wisconsin|arizona|nevada|north carolina|ohio|virginia|senate|house|governor|mayor)\b/.test(lower)) {
+    return null;
+  }
+
+  let raceType = null;
+  if (series === "KXPRESPERSON" || ticker.startsWith("KXPRESPERSON-")) {
+    raceType = "pres_winner";
+  } else if (series === "KXPRESNOMD" || ticker.startsWith("KXPRESNOMD-")) {
+    raceType = "pres_nom_dem";
+  } else if (series === "KXPRESNOMR" || ticker.startsWith("KXPRESNOMR-")) {
+    raceType = "pres_nom_rep";
+  } else if (/\bdemocratic\b/.test(lower) && /\b(presidential|presidency)\b/.test(lower) && /\b(nominee|nomination)\b/.test(lower)) {
+    raceType = "pres_nom_dem";
+  } else if (/\brepublican\b/.test(lower) && /\b(presidential|presidency)\b/.test(lower) && /\b(nominee|nomination)\b/.test(lower)) {
+    raceType = "pres_nom_rep";
+  } else if (/\bpresidential election\b/.test(lower) && /\b(win|winner)\b/.test(lower)) {
+    raceType = "pres_winner";
+  }
+
+  if (!raceType) return null;
+
+  let year = null;
+  const tYear = ticker.match(/-(2[4-9]|3[0-9])-/);
+  if (tYear) {
+    year = 2000 + Number(tYear[1]);
+  } else {
+    const years = [...extractYears(combined)];
+    if (years.length === 1) year = years[0];
+  }
+  if (!year) return null;
+
+  let candidateRaw = market.subTitle || "";
+  if (!candidateRaw) {
+    const m = String(market.question || "").match(/^Will\s+(.+?)\s+(?:win|be the nominee)\b/i);
+    if (m) candidateRaw = m[1];
+  }
+  const candidate = normalizePersonName(candidateRaw);
+  if (!candidate || candidate.split(" ").length < 2) return null;
+
+  return { raceType, year, candidate };
+}
+
+function resolveTeam(table, text, tickerSuffix) {
+  const code = String(tickerSuffix || "").toUpperCase();
+  if (code) {
+    const byCode = table.find(([, abbr]) => abbr === code);
+    if (byCode) return byCode[0];
+  }
+  const lower = String(text || "").toLowerCase();
+  // Match longest aliases first so "los angeles lakers" beats ambiguous city prefixes
+  let best = null;
+  let bestLen = 0;
+  for (const [slug, , aliases] of table) {
+    for (const alias of aliases) {
+      const re = new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+      if (re.test(lower) && alias.length > bestLen) {
+        best = slug;
+        bestLen = alias.length;
+      }
+    }
+  }
+  return best;
+}
+
+function extractChampionshipSignature(market) {
+  const ticker = String(market.id || "").toUpperCase();
+  const series = String(market.seriesTicker || "").toUpperCase();
+  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
+  const lower = combined.toLowerCase();
+
+  // Reject conference/matchup/game-level submarkets
+  if (/\b(afc|nfc|eastern|western|conference|division|exact matchup|mvp|playoffs.*advance|game\s+\d|wins on \d{4})\b/.test(lower)) {
+    return null;
+  }
+
+  let league = null;
+  if (
+    series === "KXNBA" ||
+    /^KXNBA-\d{2}-/.test(ticker) ||
+    (/\b(nba finals|nba.*champion|pro basketball finals)\b/.test(lower) && /\bwin\b/.test(lower))
+  ) {
+    league = "nba_champ";
+  } else if (
+    series === "KXSB" ||
+    /^KXSB-\d{2}-/.test(ticker) ||
+    (/\b(super bowl|nfl league championship|pro football championship|pro football.*champion)\b/.test(lower) && /\bwin\b/.test(lower))
+  ) {
+    league = "nfl_champ";
+  }
+
+  if (!league) return null;
+
+  let year = null;
+  let suffix = "";
+  const kMatch = ticker.match(/^KX(?:NBA|SB)-(\d{2})-([A-Z0-9]+)$/);
+  if (kMatch) {
+    year = 2000 + Number(kMatch[1]);
+    suffix = kMatch[2];
+  } else {
+    const years = [...extractYears(combined)];
+    if (years.length === 1) year = years[0];
+  }
+  if (!year) return null;
+
+  const table = league === "nba_champ" ? NBA_TEAMS : NFL_TEAMS;
+  const team = resolveTeam(table, `${market.subTitle || ""} ${market.question || ""}`, suffix);
+  if (!team) return null;
+
+  return { league, year, team };
+}
+
+function extractRecessionSignature(market) {
+  const ticker = String(market.id || "").toUpperCase();
+  const series = String(market.seriesTicker || "").toUpperCase();
+  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
+  const lower = combined.toLowerCase();
+
+  const isKalshiRec = series === "KXRECSSNBER" || ticker.startsWith("KXRECSSNBER-");
+  const isTextRec =
+    /\brecession\b/.test(lower) &&
+    !/\b(uk|britain|germany|china|japan|canada|europe|eurozone|australia|global|world)\b/.test(lower);
+
+  if (!isKalshiRec && !isTextRec) return null;
+
+  let year = null;
+  const kMatch = ticker.match(/^KXRECSSNBER-(\d{2})$/);
+  if (kMatch) {
+    year = 2000 + Number(kMatch[1]);
+  } else {
+    const years = [...extractYears(combined)];
+    if (years.length === 1) year = years[0];
+  }
+  if (!year) return null;
+
+  return { year };
+}
+
+function extractCryptoThresholdSignature(market) {
+  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
+  const lower = combined.toLowerCase();
+
+  let asset = null;
+  if (/\b(bitcoin|btc)\b/.test(lower)) asset = "BTC";
+  else if (/\b(ethereum|eth)\b/.test(lower)) asset = "ETH";
+  else if (/\b(solana|sol)\b/.test(lower)) asset = "SOL";
+  if (!asset) return null;
+
+  // Ignore up-or-down 5m/15m/hourly markets without explicit strike prices
+  if (/\bup or down\b/.test(lower)) return null;
+
+  const direction = extractDirection(combined);
+  if (!direction) return null;
+
+  const usdNums = extractNumbers(combined).filter((n) => n.kind === "usd" && n.value >= 10);
+  // Normalize $109,999.99 -> $110,000 and deduplicate repeated price tokens across title + subTitle
+  const uniquePrices = [
+    ...new Set(
+      usdNums.map((n) =>
+        Math.abs(n.value - Math.round(n.value)) <= 0.05 ? Math.round(n.value) : n.value
+      )
+    )
+  ];
+  if (uniquePrices.length !== 1) return null;
+  const priceUsd = uniquePrices[0];
+
+  const years = [...extractYears(combined)];
+  const months = [...extractMonths(combined)];
+  let year = years.length === 1 ? years[0] : null;
+  let month = months.length === 1 ? months[0] : null;
+  if (!year && market.endTs) {
+    year = new Date(market.endTs * 1000).getUTCFullYear();
+  }
+  if (!year) return null;
+
+  return { asset, direction, priceUsd, year, month };
+}
+
+function tokenizeText(text) {
+  const raw = String(text || "")
+    .replace(/['’`]/g, "")
+    .replace(/[^A-Za-z0-9\s]/g, " ");
+  const tokens = new Set();
+  const entityTokens = new Set();
+  for (const word of raw.split(/\s+/)) {
+    if (!word) continue;
+    const low = word.toLowerCase();
+    if (low.length < 3 || STOPWORDS.has(low) || /^\d+$/.test(low)) continue;
+    tokens.add(low);
+    if (/^[A-Z][a-z]{2,}/.test(word) || /^[A-Z]{2,5}$/.test(word)) {
+      entityTokens.add(low);
+    }
+  }
+  return { tokens, entityTokens };
+}
+
+export function extractMarketSignature(market) {
+  const fed = extractFedSignature(market);
+  if (fed) return { domain: "fed", fed };
+
+  const election = extractElectionSignature(market);
+  if (election) return { domain: "election", election };
+
+  const championship = extractChampionshipSignature(market);
+  if (championship) return { domain: "championship", championship };
+
+  const recession = extractRecessionSignature(market);
+  if (recession) return { domain: "recession", recession };
+
+  const crypto = extractCryptoThresholdSignature(market);
+  if (crypto) return { domain: "crypto", crypto };
+
+  const fullText = `${market.question || ""} ${market.subTitle || ""}`.trim();
+  const { tokens, entityTokens } = tokenizeText(fullText);
+  return {
+    domain: "general",
+    general: {
+      years: extractYears(fullText),
+      months: extractMonths(fullText),
+      numbers: extractNumbers(fullText),
+      direction: extractDirection(fullText),
+      tokens,
+      entityTokens
+    }
+  };
+}
+
+function setsIntersect(a, b) {
+  for (const item of a) {
+    if (b.has(item)) return true;
+  }
+  return false;
+}
+
+function numbersCompatible(numsA, numsB) {
+  if (!numsA.length || !numsB.length) return true;
+  // If both sides contain numbers of the same kind, at least one pair must agree within 1%
+  for (const kind of ["usd", "pct", "bps"]) {
+    const a = numsA.filter((n) => n.kind === kind);
+    const b = numsB.filter((n) => n.kind === kind);
+    if (a.length && b.length) {
+      let matched = false;
+      for (const x of a) {
+        for (const y of b) {
+          const tol = Math.max(0.01, Math.max(Math.abs(x.value), Math.abs(y.value)) * 0.01);
+          if (Math.abs(x.value - y.value) <= tol) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+      }
+      if (!matched) return false;
+    }
+  }
+  return true;
+}
+
+export function scorePairMatch(poly, kalshi, idfMap = null) {
+  const sigA = poly._sig || extractMarketSignature(poly);
+  const sigB = kalshi._sig || extractMarketSignature(kalshi);
+
+  // Strict domain isolation prevents cross-vertical false matches
+  if (sigA.domain !== sigB.domain) return null;
+
+  if (sigA.domain === "fed") {
+    const a = sigA.fed;
+    const b = sigB.fed;
+    if (a.year !== b.year || a.month !== b.month || a.bucket !== b.bucket) return null;
+    return {
+      matchConfidence: 98,
+      matchedBy: "exact_fed_bucket",
+      reason: `FOMC ${a.year}-${String(a.month).padStart(2, "0")} bucket ${a.bucket}`
+    };
+  }
+
+  if (sigA.domain === "election") {
+    const a = sigA.election;
+    const b = sigB.election;
+    if (a.raceType !== b.raceType || a.year !== b.year || a.candidate !== b.candidate) {
+      return null;
+    }
+    return {
+      matchConfidence: 95,
+      matchedBy: "exact_election_candidate",
+      reason: `${a.raceType} ${a.year}: ${a.candidate}`
+    };
+  }
+
+  if (sigA.domain === "championship") {
+    const a = sigA.championship;
+    const b = sigB.championship;
+    if (a.league !== b.league || a.year !== b.year || a.team !== b.team) {
+      return null;
+    }
+    return {
+      matchConfidence: 94,
+      matchedBy: "exact_championship_team",
+      reason: `${a.league} ${a.year}: ${a.team}`
+    };
+  }
+
+  if (sigA.domain === "recession") {
+    const a = sigA.recession;
+    const b = sigB.recession;
+    if (a.year !== b.year) return null;
+    return {
+      matchConfidence: 92,
+      matchedBy: "exact_macro_recession",
+      reason: `US recession ${a.year}`
+    };
+  }
+
+  if (sigA.domain === "crypto") {
+    const a = sigA.crypto;
+    const b = sigB.crypto;
+    if (a.asset !== b.asset || a.direction !== b.direction) return null;
+    const tol = Math.max(1, Math.max(a.priceUsd, b.priceUsd) * 0.0015);
+    if (Math.abs(a.priceUsd - b.priceUsd) > tol) return null;
+
+    const closeDiffSec =
+      poly.endTs && kalshi.endTs ? Math.abs(poly.endTs - kalshi.endTs) : Infinity;
+    const sameYearMonth = a.year === b.year && a.month && b.month && a.month === b.month;
+    const sameBoundary = closeDiffSec <= 48 * 3600;
+    if (a.month && b.month && a.month !== b.month && !sameBoundary) return null;
+    if (a.year !== b.year && !sameBoundary) return null;
+    if (!sameYearMonth && !sameBoundary) return null;
+
+    return {
+      matchConfidence: 90,
+      matchedBy: "exact_crypto_threshold",
+      reason: `${a.asset} ${a.direction} $${a.priceUsd.toLocaleString("en-US")} (${a.year})`
+    };
+  }
+
+  // Tier 2: Strict general entity + date + direction + numeric overlap
+  const a = sigA.general;
+  const b = sigB.general;
+
+  // Hard Year guard
+  const bothYears = a.years.size > 0 && b.years.size > 0;
+  if (bothYears && !setsIntersect(a.years, b.years)) return null;
+
+  // Hard Month guard (prevents Jan vs Mar false matches)
+  const bothMonths = a.months.size > 0 && b.months.size > 0;
+  const closeDiffSec =
+    poly.endTs && kalshi.endTs ? Math.abs(poly.endTs - kalshi.endTs) : Infinity;
+  if (bothMonths && !setsIntersect(a.months, b.months) && closeDiffSec > 48 * 3600) {
+    return null;
+  }
+
+  // Hard Direction guard
+  if (a.direction && b.direction && a.direction !== b.direction) return null;
+
+  // Hard Numeric threshold guard
+  if (!numbersCompatible(a.numbers, b.numbers)) return null;
+
+  // Hard Date proximity guard: require close-date <= 14 days unless exact same (year, month) OR exact same far-future year (e.g., 2050/2099)
+  const exactYearMonth =
+    bothYears && setsIntersect(a.years, b.years) && bothMonths && setsIntersect(a.months, b.months);
+  const exactSameYear = bothYears && setsIntersect(a.years, b.years);
+  if (!exactYearMonth && closeDiffSec > 14 * 86400) {
+    // Allow matching same explicit year when close_time differs slightly on multi-year markets only if <= 45 days
+    if (!(exactSameYear && closeDiffSec <= 45 * 86400)) {
+      return null;
+    }
+  }
+
+  // Weighted IDF/Jaccard + Entity overlap
+  if (a.tokens.size < 2 || b.tokens.size < 2) return null;
+  let interWeight = 0;
+  let unionWeight = 0;
+  let sharedCount = 0;
+  let sharedEntities = 0;
+  const sharedTokens = [];
+
+  const union = new Set([...a.tokens, ...b.tokens]);
+  for (const tok of union) {
+    const w = idfMap ? (idfMap.get(tok) || 1.5) : 1.5;
+    unionWeight += w;
+    if (a.tokens.has(tok) && b.tokens.has(tok)) {
+      interWeight += w;
+      sharedCount += 1;
+      sharedTokens.push(tok);
+      if (a.entityTokens.has(tok) || b.entityTokens.has(tok)) {
+        sharedEntities += 1;
+      }
+    }
+  }
+
+  if (sharedCount < 2) return null;
+  const weightedJaccard = unionWeight > 0 ? interWeight / unionWeight : 0;
+  if (weightedJaccard < 0.42) return null;
+  if (sharedEntities < 1 && weightedJaccard < 0.6) return null;
+
+  const dateBonus = exactYearMonth ? 8 : closeDiffSec <= 3 * 86400 ? 7 : closeDiffSec <= 14 * 86400 ? 4 : 0;
+  const entityBonus = Math.min(6, sharedEntities * 3);
+  const confidence = Math.round(clamp(44 + weightedJaccard * 42 + dateBonus + entityBonus, 0, 89));
+  if (confidence < 65) return null;
+
+  return {
+    matchConfidence: confidence,
+    matchedBy: "entity_date_overlap",
+    reason: `Shared [${sharedTokens.slice(0, 4).join(", ")}] (IDF-J=${weightedJaccard.toFixed(2)})`
+  };
+}
+
+function buildIdfMap(markets) {
+  const df = new Map();
+  let total = 0;
+  for (const m of markets) {
+    const sig = m._sig;
+    if (!sig || sig.domain !== "general") continue;
+    total += 1;
+    for (const tok of sig.general.tokens) {
+      df.set(tok, (df.get(tok) || 0) + 1);
+    }
+  }
+  const idf = new Map();
+  for (const [tok, count] of df.entries()) {
+    idf.set(tok, Math.log((total + 2) / (count + 1)) + 1);
+  }
+  return idf;
+}
+
+export function matchMarkets(polyMarkets, kalshiMarkets, now = nowSec()) {
+  const polyList = polyMarkets.map((m) => ({ ...m, _sig: extractMarketSignature(m) }));
+  const kalshiList = kalshiMarkets.map((m) => ({ ...m, _sig: extractMarketSignature(m) }));
+  const idfMap = buildIdfMap([...polyList, ...kalshiList]);
+
+  // Group by domain for fast O(sum(n_d * m_d)) matching
+  const kalshiByDomain = new Map();
+  for (const k of kalshiList) {
+    const d = k._sig.domain;
+    if (!kalshiByDomain.has(d)) kalshiByDomain.set(d, []);
+    kalshiByDomain.get(d).push(k);
+  }
+
+  // Further index general Kalshi markets by token to stay ultra-fast (<5ms in Worker CPU)
+  const kalshiTokenIndex = new Map();
+  for (const k of kalshiByDomain.get("general") || []) {
+    for (const tok of k._sig.general.tokens) {
+      if (!kalshiTokenIndex.has(tok)) kalshiTokenIndex.set(tok, []);
+      kalshiTokenIndex.get(tok).push(k);
+    }
+  }
+
+  const candidates = [];
+  for (const p of polyList) {
+    const d = p._sig.domain;
+    let pool;
+    if (d === "general") {
+      const seen = new Set();
+      pool = [];
+      for (const tok of p._sig.general.tokens) {
+        const bucket = kalshiTokenIndex.get(tok);
+        if (!bucket || bucket.length > 60) continue;
+        for (const k of bucket) {
+          if (!seen.has(k.id)) {
+            seen.add(k.id);
+            pool.push(k);
+          }
+        }
+      }
+    } else {
+      pool = kalshiByDomain.get(d) || [];
+    }
+
+    for (const k of pool) {
+      const match = scorePairMatch(p, k, idfMap);
+      if (!match || match.matchConfidence < 65) continue;
+      candidates.push({
+        poly: p,
+        kalshi: k,
+        match,
+        volume: toNum(p.volumeUsd) + toNum(k.volumeUsd)
+      });
+    }
+  }
+
+  // Greedy 1-to-1 assignment by highest confidence then highest combined volume
+  candidates.sort((a, b) => {
+    if (b.match.matchConfidence !== a.match.matchConfidence) {
+      return b.match.matchConfidence - a.match.matchConfidence;
+    }
+    return b.volume - a.volume;
+  });
+
+  const usedPoly = new Set();
+  const usedKalshi = new Set();
+  const opportunities = [];
+
+  for (const cand of candidates) {
+    if (usedPoly.has(cand.poly.id) || usedKalshi.has(cand.kalshi.id)) continue;
+    usedPoly.add(cand.poly.id);
+    usedKalshi.add(cand.kalshi.id);
+    opportunities.push(computeOpportunity(cand.poly, cand.kalshi, cand.match, now));
+  }
+
+  // Sort: ARB_NET -> ARB_GROSS -> DIVERGENCE -> TRACKED, then edge/spread DESC
+  const rankOrder = { ARB_NET: 0, ARB_GROSS: 1, DIVERGENCE: 2, TRACKED: 3 };
+  opportunities.sort((a, b) => {
+    const ra = rankOrder[a.opportunityType] ?? 9;
+    const rb = rankOrder[b.opportunityType] ?? 9;
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) return b.netEdgePct - a.netEdgePct;
+    if (ra === 1) return b.grossEdgePct - a.grossEdgePct;
+    if (b.midSpreadPct !== a.midSpreadPct) return b.midSpreadPct - a.midSpreadPct;
+    return b.combinedVolumeUsd - a.combinedVolumeUsd;
+  });
+
+  return opportunities.map((opp, idx) => ({ rank: idx + 1, ...opp }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Live Venue Ingestion & Normalization                                */
+/* ------------------------------------------------------------------ */
+
+function inferCategory(text, seriesTicker = "") {
+  const s = `${seriesTicker} ${text}`.toLowerCase();
+  if (/\b(kxfed|kxrecss|kxgdp|kxcpi|fed|fomc|interest rate|recession|cpi|inflation|gdp)\b/.test(s)) {
+    return "macro";
+  }
+  if (/\b(kxpres|president|presidential|election|nominee|senate|governor|nato|xi jinping|pope|g7)\b/.test(s)) {
+    return "politics";
+  }
+  if (/\b(kxnba|kxsb|kxnfl|kxepl|kxnhl|nba|nfl|super bowl|epl|football|basketball|championship|finals)\b/.test(s)) {
+    return "sports";
+  }
+  if (/\b(kxbtc|kxeth|kxsol|bitcoin|btc|ethereum|eth|solana|sol|crypto)\b/.test(s)) {
+    return "crypto";
+  }
+  return "other";
+}
+
+export function normalizePolymarket(raw, parentEvent = null) {
+  if (!raw || raw.closed === true || raw.active === false) return null;
+  const outcomes = parseList(raw.outcomes).map((o) => String(o).trim().toLowerCase());
+  if (outcomes.length !== 2 || outcomes[0] !== "yes" || outcomes[1] !== "no") return null;
+
+  const prices = parseList(raw.outcomePrices).map(toNum);
+  const rawBid = raw.bestBid !== undefined && raw.bestBid !== null ? toNum(raw.bestBid) : null;
+  const rawAsk = raw.bestAsk !== undefined && raw.bestAsk !== null ? toNum(raw.bestAsk) : null;
+
+  let yesAsk = rawAsk !== null && rawAsk > 0 && rawAsk <= 1 ? rawAsk : prices[0];
+  let yesBid = rawBid !== null && rawBid >= 0 && rawBid <= 1 ? rawBid : prices[0];
+  if (yesBid > yesAsk && yesAsk > 0) yesBid = yesAsk;
+
+  // Complementary CLOB pricing: NO ask = 1 - YES bid (when YES bid exists)
+  let noAsk =
+    rawBid !== null && rawBid > 0 && rawBid < 1
+      ? round4(1 - rawBid)
+      : prices[1] > 0 && prices[1] <= 1
+        ? prices[1]
+        : round4(1 - yesAsk);
+  let noBid = yesAsk > 0 && yesAsk < 1 ? round4(1 - yesAsk) : round4(1 - noAsk);
+
+  if (yesAsk <= 0 || yesAsk > 1 || noAsk <= 0 || noAsk > 1) return null;
+  if (yesAsk >= 0.999 && noAsk >= 0.999) return null;
+  if (yesAsk - yesBid > 0.35) return null;
+
+  const yesMid =
+    yesBid > 0 && yesAsk > 0
+      ? round4((yesBid + yesAsk) / 2)
+      : prices[0] > 0
+        ? round4(prices[0])
+        : round4(yesAsk);
+
+  const events = Array.isArray(raw.events) ? raw.events : [];
+  const eventTitle = parentEvent?.title || events[0]?.title || "";
+  const eventSlug = parentEvent?.slug || events[0]?.slug || raw.slug || "";
+  const slug = String(raw.slug || "");
+  const id = String(raw.conditionId || raw.id || slug).toLowerCase();
+  if (!id) return null;
+
+  const question = String(raw.question || "").trim();
+  if (!question) return null;
+
+  const endDate = raw.endDate || raw.endDateIso || parentEvent?.endDate || "";
+  return {
+    venue: "polymarket",
+    id,
+    slug,
+    eventTitle,
+    question,
+    subTitle: String(raw.groupItemTitle || "").trim(),
+    category: inferCategory(`${question} ${eventTitle}`),
+    yesBid: round4(yesBid),
+    yesAsk: round4(yesAsk),
+    noBid: round4(noBid),
+    noAsk: round4(noAsk),
+    yesMid,
+    volumeUsd: toNum(raw.volume24hr || raw.volumeNum || raw.volume),
+    liquidityUsd: toNum(raw.liquidityNum || raw.liquidity),
+    endDate,
+    endTs: parseDateTs(endDate),
+    url: eventSlug
+      ? `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`
+      : `https://polymarket.com/market/${encodeURIComponent(slug)}`
+  };
+}
+
+export function normalizeKalshi(raw, parentEvent = null) {
+  if (!raw) return null;
+  const status = String(raw.status || "active").toLowerCase();
+  if (!["active", "open", "initialized"].includes(status)) return null;
+
+  const yesAsk = toNum(raw.yes_ask_dollars);
+  const yesBid = toNum(raw.yes_bid_dollars);
+  const noAsk = toNum(raw.no_ask_dollars);
+  const noBid = toNum(raw.no_bid_dollars);
+  const lastPx = toNum(raw.last_price_dollars);
+
+  if (yesAsk <= 0 || yesAsk > 1 || noAsk <= 0 || noAsk > 1) return null;
+  if (yesAsk >= 0.999 && noAsk >= 0.999) return null;
+  if (yesBid > 0 && yesAsk - yesBid > 0.35) return null;
+  if (yesBid === 0 && yesAsk > 0.35 && noAsk > 0.98) return null;
+
+  const yesMid =
+    yesBid > 0 && yesAsk > 0
+      ? round4((yesBid + yesAsk) / 2)
+      : lastPx > 0 && lastPx < 1
+        ? round4(lastPx)
+        : round4(yesAsk);
+
+  const ticker = String(raw.ticker || "").trim();
+  if (!ticker) return null;
+  const eventTicker = String(raw.event_ticker || parentEvent?.event_ticker || "").trim();
+  const seriesTicker = String(
+    parentEvent?.series_ticker || raw.series_ticker || ticker.split("-")[0] || ""
+  ).trim();
+
+  const title = String(raw.title || parentEvent?.title || "").trim();
+  const subTitle = String(raw.yes_sub_title || raw.subtitle || "").trim();
+  const eventTitle = String(parentEvent?.title || "").trim();
+  const endDate = raw.close_time || raw.expected_expiration_time || "";
+
+  return {
+    venue: "kalshi",
+    id: ticker,
+    eventTicker,
+    seriesTicker,
+    eventTitle,
+    question: title,
+    subTitle,
+    category: inferCategory(`${title} ${eventTitle} ${subTitle}`, seriesTicker),
+    yesBid: round4(yesBid),
+    yesAsk: round4(yesAsk),
+    noBid: round4(noBid),
+    noAsk: round4(noAsk),
+    yesMid,
+    volumeUsd: toNum(raw.volume_fp || raw.volume),
+    liquidityUsd: toNum(raw.open_interest_fp || raw.open_interest),
+    endDate,
+    endTs: parseDateTs(endDate),
+    url: seriesTicker
+      ? `https://kalshi.com/markets/${encodeURIComponent(seriesTicker.toLowerCase())}`
+      : `https://kalshi.com/markets`
+  };
+}
+
+export function normalizeLimitless(raw) {
+  if (!raw || raw.expired === true || raw.hidden === true) return null;
+  const prices = Array.isArray(raw.prices) ? raw.prices.map(toNum) : [];
+  if (prices.length < 2) return null;
+  const yesMid = clamp(prices[0], 0, 1);
+  const noMid = clamp(prices[1], 0, 1);
+  if (yesMid <= 0 || yesMid >= 1) return null;
+  const slug = String(raw.slug || raw.id || "").trim();
+  if (!slug) return null;
+  return {
+    venue: "limitless",
+    id: slug,
+    slug,
+    question: String(raw.title || "").trim(),
+    subTitle: "",
+    eventTitle: "",
+    category: inferCategory(raw.title || ""),
+    yesBid: round4(yesMid),
+    yesAsk: round4(yesMid),
+    noBid: round4(noMid),
+    noAsk: round4(noMid),
+    yesMid: round4(yesMid),
+    volumeUsd: toNum(raw.volumeFormatted || raw.volume),
+    liquidityUsd: 0,
+    endDate: raw.expirationDate || "",
+    endTs: parseDateTs(raw.expirationTimestamp || raw.expirationDate),
+    url: `https://limitless.exchange/markets/${encodeURIComponent(slug)}`
+  };
+}
+
+const POLY_SEARCH_QUERIES = [
+  "Fed decision",
+  "Presidential Election Winner 2028",
+  "Democratic Presidential Nominee 2028",
+  "Republican Presidential Nominee 2028",
+  "NBA 2027 Champion",
+  "Pro Football 2027 Champion",
+  "recession 2027"
+];
+
+const KALSHI_SERIES = [
+  { series: "KXFEDDECISION", limit: 50 },
+  { series: "KXPRESPERSON", limit: 100 },
+  { series: "KXPRESNOMD", limit: 100 },
+  { series: "KXPRESNOMR", limit: 100 },
+  { series: "KXNBA", limit: 40 },
+  { series: "KXSB", limit: 40 },
+  { series: "KXRECSSNBER", limit: 20 }
+];
+
+async function fetchPolymarketMarkets() {
+  const map = new Map();
+  const add = (raw, parentEvent = null) => {
+    const norm = normalizePolymarket(raw, parentEvent);
+    if (norm && !map.has(norm.id)) map.set(norm.id, norm);
+  };
+
+  const requests = [
+    fetchJson(
+      `${POLY_MARKETS_URL}?active=true&closed=false&limit=150&order=volume24hr&ascending=false`,
+      { timeout: 8500 }
+    ).then((rows) => {
+      if (Array.isArray(rows)) {
+        for (const row of rows) add(row);
+      }
+      return true;
+    }),
+    ...POLY_SEARCH_QUERIES.map((q) =>
+      fetchJson(
+        `${POLY_SEARCH_URL}?q=${encodeURIComponent(q)}&events_status=active`,
+        { timeout: 9500 }
+      )
+        .then((body) => {
+          const events = Array.isArray(body?.events) ? body.events : [];
+          for (const ev of events.slice(0, 6)) {
+            const mkts = Array.isArray(ev?.markets) ? ev.markets : [];
+            for (const m of mkts) add(m, ev);
+          }
+          return true;
+        })
+        .catch(() => false)
+    )
+  ];
+
+  const results = await Promise.allSettled(requests);
+  const okCount = results.filter((r) => r.status === "fulfilled" && r.value).length;
+  if (okCount === 0 && map.size === 0) {
+    throw new Error("Polymarket Gamma API unavailable");
+  }
+  return [...map.values()];
+}
+
+async function fetchKalshiMarkets() {
+  const map = new Map();
+  const add = (raw, parentEvent = null) => {
+    const norm = normalizeKalshi(raw, parentEvent);
+    if (norm && !map.has(norm.id)) map.set(norm.id, norm);
+  };
+
+  const requests = [
+    ...KALSHI_SERIES.map(({ series, limit }) =>
+      fetchJson(
+        `${KALSHI_BASE_URL}/markets?status=open&series_ticker=${encodeURIComponent(series)}&limit=${limit}`,
+        { timeout: 8500 }
+      )
+        .then((body) => {
+          const rows = Array.isArray(body?.markets) ? body.markets : [];
+          for (const row of rows) add(row, { series_ticker: series });
+          return true;
+        })
+        .catch(() => false)
+    ),
+    fetchJson(
+      `${KALSHI_BASE_URL}/events?status=open&with_nested_markets=true&limit=100`,
+      { timeout: 9000 }
+    )
+      .then((body) => {
+        const events = Array.isArray(body?.events) ? body.events : [];
+        for (const ev of events) {
+          const mkts = Array.isArray(ev?.markets) ? ev.markets : [];
+          for (const m of mkts) add(m, ev);
+        }
+        return true;
+      })
+      .catch(() => false)
+  ];
+
+  const results = await Promise.allSettled(requests);
+  const okCount = results.filter((r) => r.status === "fulfilled" && r.value).length;
+  if (okCount === 0 && map.size === 0) {
+    throw new Error("Kalshi Public Trade API unavailable");
+  }
+  return [...map.values()];
+}
+
+async function fetchLimitlessMarketsOptional() {
+  try {
+    const body = await fetchJson(LIMITLESS_ACTIVE_URL, { timeout: 3500 });
+    const rows = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : [];
+    const out = [];
+    for (const row of rows) {
+      const norm = normalizeLimitless(row);
+      if (norm) out.push(norm);
+    }
+    return { ok: true, count: out.length, markets: out };
+  } catch (err) {
+    return { ok: false, count: 0, markets: [], error: String(err?.message || err).slice(0, 120) };
+  }
+}
+
+export async function loadSnapshot(env = {}) {
+  const t0 = Date.now();
+  const [polyMarkets, kalshiMarkets, limitless] = await Promise.all([
+    fetchPolymarketMarkets(),
+    fetchKalshiMarkets(),
+    fetchLimitlessMarketsOptional()
+  ]);
+
+  const now = nowSec();
+  const opportunities = matchMarkets(polyMarkets, kalshiMarkets, now);
+  const pureArbs = opportunities.filter((o) => o.isPureArb);
+  const netArbs = opportunities.filter((o) => o.isNetArb);
+  const divergences = opportunities.filter((o) => o.isDivergence);
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    elapsedMs: Date.now() - t0,
+    stats: {
+      generatedAt: new Date().toISOString(),
+      polymarketMarkets: polyMarkets.length,
+      kalshiMarkets: kalshiMarkets.length,
+      limitlessMarkets: limitless.count,
+      matchedPairs: opportunities.length,
+      pureArbs: pureArbs.length,
+      netArbs: netArbs.length,
+      divergences: divergences.length,
+      bestGrossEdgePct: pureArbs.length
+        ? round2(Math.max(...pureArbs.map((o) => o.grossEdgePct)))
+        : (opportunities[0]?.grossEdgePct ?? 0),
+      bestNetEdgePct: netArbs.length
+        ? round2(Math.max(...netArbs.map((o) => o.netEdgePct)))
+        : (opportunities[0]?.netEdgePct ?? 0),
+      maxMidSpreadPct: opportunities.length
+        ? round2(Math.max(...opportunities.map((o) => o.midSpreadPct)))
+        : 0
+    },
+    sources: {
+      polymarket: { ok: true, markets: polyMarkets.length, url: POLY_MARKETS_URL },
+      kalshi: { ok: true, markets: kalshiMarkets.length, url: KALSHI_BASE_URL },
+      limitless: {
+        ok: limitless.ok,
+        markets: limitless.count,
+        optional: true,
+        url: LIMITLESS_ACTIVE_URL
+      }
+    },
+    opportunities
+  };
+}
+
+async function getSnapshot(env = {}) {
+  const ttl = Math.max(5, Number(env.SNAPSHOT_TTL_SECONDS || 45));
+  const nowMs = Date.now();
+  if (snapshotCache.data && nowMs - snapshotCache.at < ttl * 1000) {
+    return snapshotCache.data;
+  }
+  if (snapshotCache.promise) return snapshotCache.promise;
+
+  snapshotCache.promise = (async () => {
+    try {
+      const data = await loadSnapshot(env);
+      snapshotCache = { at: Date.now(), data, promise: null };
+      return data;
+    } catch (error) {
+      snapshotCache.promise = null;
+      throw error;
+    }
+  })();
+  return snapshotCache.promise;
+}
+
+/* ------------------------------------------------------------------ */
+/* On-chain USDC Activation (Base + Solana: $7/7d, $19/30d)            */
+/* ------------------------------------------------------------------ */
+
+function paymentFail(status, code, message, details) {
+  return { ok: false, status, code, message, details };
+}
+
+export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    return paymentFail(
+      400,
+      "invalid_tx_hash",
+      "Base transaction hash must be 0x followed by 64 hex characters."
+    );
+  }
+
+  let receipt;
+  try {
+    receipt = await rpcFirst(BASE_RPCS, "eth_getTransactionReceipt", [txHash]);
+  } catch {
+    return paymentFail(
+      502,
+      "rpc_unavailable",
+      "Base RPC is unavailable right now. Try again in a moment."
+    );
+  }
+  if (!receipt) {
+    return paymentFail(404, "tx_not_found", "Transaction not found on Base mainnet.");
+  }
+  if (String(receipt.status).toLowerCase() !== "0x1") {
+    return paymentFail(422, "tx_failed", "This transaction reverted on-chain.");
+  }
+
+  let total = 0n;
+  for (const log of Array.isArray(receipt.logs) ? receipt.logs : []) {
+    if (String(log.address || "").toLowerCase() !== USDC_BASE.toLowerCase()) continue;
+    const topics = Array.isArray(log.topics) ? log.topics : [];
+    if (String(topics[0] || "").toLowerCase() !== TRANSFER_TOPIC) continue;
+    if (topics.length < 3) continue;
+    const to = `0x${String(topics[2]).slice(-40).toLowerCase()}`;
+    if (to !== PAY_BASE.toLowerCase()) continue;
+    try {
+      total += BigInt(log.data || "0x0");
+    } catch {
+      /* malformed log ignored */
+    }
+  }
+
+  if (total === 0n) {
+    return paymentFail(
+      422,
+      "wrong_recipient",
+      "No USDC Transfer to the CrossArb Base payTo address was found in this transaction."
+    );
+  }
+  if (total < MIN_PASS_RAW) {
+    return paymentFail(
+      402,
+      "insufficient_amount",
+      `Received ${formatUsdcRaw(total)} USDC; the minimum pass is 7 USDC.`,
+      { amountUsdc: Number(total) / 10 ** USDC_DECIMALS, requiredUsdc: 7 }
+    );
+  }
+
+  let timestamp = 0;
+  try {
+    const block = await rpcFirst(BASE_RPCS, "eth_getBlockByNumber", [
+      receipt.blockNumber,
+      false
+    ]);
+    if (block?.timestamp) timestamp = Number(BigInt(block.timestamp));
+  } catch {
+    /* optional */
+  }
+  if (timestamp) {
+    const age = now - timestamp;
+    if (age > TX_MAX_AGE_SECONDS) {
+      return paymentFail(
+        422,
+        "tx_too_old",
+        "This transaction is older than 30 days and cannot activate a new pass."
+      );
+    }
+    if (age < -300) {
+      return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+    }
+  }
+
+  return {
+    ok: true,
+    chain: "base",
+    txHash: txHash.toLowerCase(),
+    amountUsdc: Number(total) / 10 ** USDC_DECIMALS,
+    amountRaw: total.toString(),
+    blockNumber: receipt.blockNumber,
+    timestamp: timestamp || null
+  };
+}
+
+export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature)) {
+    return paymentFail(
+      400,
+      "invalid_tx_hash",
+      "Solana signature must be base58 and 64–88 characters long."
+    );
+  }
+
+  let tx;
+  try {
+    tx = await rpcFirst(SOL_RPCS, "getTransaction", [
+      signature,
+      {
+        encoding: "jsonParsed",
+        maxSupportedTransactionVersion: 0,
+        commitment: "confirmed"
+      }
+    ]);
+  } catch {
+    return paymentFail(
+      502,
+      "rpc_unavailable",
+      "Solana RPC is unavailable right now. Try again in a moment."
+    );
+  }
+  if (!tx) {
+    return paymentFail(404, "tx_not_found", "Transaction not found on Solana mainnet.");
+  }
+  if (tx.meta?.err) {
+    return paymentFail(422, "tx_failed", "This transaction failed on-chain.");
+  }
+
+  const pre = Array.isArray(tx.meta?.preTokenBalances) ? tx.meta.preTokenBalances : [];
+  const post = Array.isArray(tx.meta?.postTokenBalances) ? tx.meta.postTokenBalances : [];
+  const balanceForPayTo = (balances) =>
+    balances.reduce((sum, balance) => {
+      if (String(balance.mint || "") !== USDC_SOL) return sum;
+      if (String(balance.owner || "") !== PAY_SOL) return sum;
+      try {
+        return sum + BigInt(balance.uiTokenAmount?.amount || "0");
+      } catch {
+        return sum;
+      }
+    }, 0n);
+
+  const delta = balanceForPayTo(post) - balanceForPayTo(pre);
+  if (delta <= 0n) {
+    return paymentFail(
+      422,
+      "wrong_recipient",
+      "No positive USDC balance delta to the CrossArb Solana payTo address was found."
+    );
+  }
+  if (delta < MIN_PASS_RAW) {
+    return paymentFail(
+      402,
+      "insufficient_amount",
+      `Received ${formatUsdcRaw(delta)} USDC; the minimum pass is 7 USDC.`,
+      { amountUsdc: Number(delta) / 10 ** USDC_DECIMALS, requiredUsdc: 7 }
+    );
+  }
+
+  const timestamp = Number(tx.blockTime || 0);
+  if (timestamp) {
+    const age = now - timestamp;
+    if (age > TX_MAX_AGE_SECONDS) {
+      return paymentFail(
+        422,
+        "tx_too_old",
+        "This transaction is older than 30 days and cannot activate a new pass."
+      );
+    }
+    if (age < -300) {
+      return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+    }
+  }
+
+  return {
+    ok: true,
+    chain: "solana",
+    txHash: signature,
+    amountUsdc: Number(delta) / 10 ** USDC_DECIMALS,
+    amountRaw: delta.toString(),
+    slot: tx.slot || null,
+    timestamp: timestamp || null
+  };
+}
+
+async function handleActivate(request, env) {
+  if (!env.SIGNING_SECRET) {
+    return errorResponse(
+      503,
+      "signing_secret_missing",
+      "Activation is not configured. Set the SIGNING_SECRET Worker secret."
+    );
+  }
+
+  let body;
+  try {
+    body = await readJson(request);
+  } catch (error) {
+    return errorResponse(error.status || 400, error.code || "invalid_json", error.message);
+  }
+
+  const chain = String(body.chain || "").toLowerCase();
+  const txHash = String(body.txHash || body.tx || "").trim();
+  if (!["base", "solana"].includes(chain)) {
+    return errorResponse(400, "invalid_chain", "chain must be 'base' or 'solana'.");
+  }
+  if (!txHash) {
+    return errorResponse(400, "missing_tx_hash", "Provide the USDC transfer txHash.");
+  }
+
+  let proof;
+  try {
+    proof =
+      chain === "base"
+        ? await verifyBasePayment(txHash)
+        : await verifySolanaPayment(txHash);
+  } catch {
+    return errorResponse(
+      502,
+      "verification_error",
+      "Could not verify this transaction right now. Try again."
+    );
+  }
+  if (!proof.ok) {
+    return errorResponse(proof.status, proof.code, proof.message, proof.details);
+  }
+
+  const hasKv = isKvBound(env);
+  const replayKey = `tx:${chain}:${txHash.toLowerCase()}`;
+  if (hasKv) {
+    try {
+      const seenRaw = await env.CROSSARB_KV.get(replayKey);
+      if (seenRaw) {
+        let seen = null;
+        try {
+          seen = JSON.parse(seenRaw);
+        } catch {
+          seen = null;
+        }
+        if (seen && typeof seen.apiKey === "string" && Number.isFinite(seen.exp)) {
+          if (seen.exp <= nowSec()) {
+            return errorResponse(
+              409,
+              "tx_already_used",
+              "This transaction's CrossArb pass has already expired and cannot be reused."
+            );
+          }
+          return jsonResponse(
+            {
+              ok: true,
+              tier: seen.tier,
+              plan: seen.plan,
+              amountUsdc: seen.amountUsdc,
+              chain: seen.chain || chain,
+              txHash: seen.txHash || proof.txHash,
+              apiKey: seen.apiKey,
+              expiresAt: seen.expiresAt || new Date(seen.exp * 1000).toISOString(),
+              expiresInDays: seen.expiresInDays,
+              usage: {
+                authorization: `Bearer ${seen.apiKey}`,
+                endpoints: [
+                  "GET /api/pro/spreads",
+                  "GET /api/pro/alerts",
+                  "POST /api/pro/alerts",
+                  "POST /mcp"
+                ]
+              },
+              replayProtection: true,
+              replayed: true,
+              note: "Returned existing key for this transaction (idempotent replay protection)."
+            },
+            200,
+            { "cache-control": "no-store" }
+          );
+        }
+        return errorResponse(
+          409,
+          "tx_already_used",
+          "This transaction has already been used to activate a CrossArb key."
+        );
+      }
+    } catch {
+      /* KV read failed; continue */
+    }
+  }
+
+  const tier = BigInt(proof.amountRaw) >= PRO_RAW ? "pro" : "pass";
+  const days = tier === "pro" ? PRO_DAYS : PASS_DAYS;
+  const plan = tier === "pro" ? "$19 / 30 days" : "$7 / 7 days";
+  const issuedAt = nowSec();
+  const expires = issuedAt + days * 86400;
+  const expiresAt = new Date(expires * 1000).toISOString();
+  const amountUsdc = Number(proof.amountUsdc.toFixed(6));
+  const payload = {
+    v: 1,
+    t: tier,
+    exp: expires,
+    iat: issuedAt,
+    chain,
+    tx: txHash.toLowerCase(),
+    amt: amountUsdc
+  };
+  const apiKey = await signKey(payload, env.SIGNING_SECRET);
+
+  if (hasKv) {
+    try {
+      await env.CROSSARB_KV.put(
+        replayKey,
+        JSON.stringify({
+          at: issuedAt,
+          exp: expires,
+          expiresAt,
+          expiresInDays: days,
+          tier,
+          plan,
+          amountUsdc,
+          chain,
+          txHash: proof.txHash,
+          apiKey
+        }),
+        { expirationTtl: TX_MAX_AGE_SECONDS }
+      );
+    } catch {
+      /* optional */
+    }
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      tier,
+      plan,
+      amountUsdc,
+      chain,
+      txHash: proof.txHash,
+      apiKey,
+      expiresAt,
+      expiresInDays: days,
+      usage: {
+        authorization: `Bearer ${apiKey}`,
+        endpoints: [
+          "GET /api/pro/spreads",
+          "GET /api/pro/alerts",
+          "POST /api/pro/alerts",
+          "POST /mcp"
+        ]
+      },
+      replayProtection: Boolean(hasKv),
+      replayed: false,
+      note: "Store this key securely. It is stateless and valid until expiry."
+    },
+    200,
+    { "cache-control": "no-store" }
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Real-Time Push Alerts (Discord Webhooks + Telegram + Cron Dedup)    */
+/* ------------------------------------------------------------------ */
+
+const DISCORD_WEBHOOK_RE =
+  /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+$/;
+const TELEGRAM_CHAT_ID_RE = /^(?:-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/;
+const ALERT_SUB_PREFIX = "alert:sub:";
+const ALERT_SEEN_PREFIX = "seen:";
+const PUBLIC_SEEN_PREFIX = "seen:public:";
+const PUBLIC_CHANNEL_LAST_TS_KEY = "public_channel_last_ts";
+const SEEN_TTL_SECONDS = 6 * 3600;
+const PUBLIC_CHANNEL_COOLDOWN_SECONDS = 3600;
+const MAX_OPPS_PER_TICK = 10;
+const MAX_ALERTS_PER_SUB_PER_TICK = 5;
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function truncateText(text, max) {
+  const str = String(text ?? "");
+  if (str.length <= max) return str;
+  return `${str.slice(0, Math.max(0, max - 1))}…`;
+}
+
+async function deriveSubId(apiKey) {
+  return (await sha256Hex(apiKey)).slice(0, 16);
+}
+
+function validateAlertInput(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, status: 400, code: "invalid_payload", message: "Body must be a JSON object." };
+  }
+
+  const discordWebhookUrl =
+    body.discordWebhookUrl === undefined || body.discordWebhookUrl === null
+      ? ""
+      : String(body.discordWebhookUrl).trim();
+  const telegramChatId =
+    body.telegramChatId === undefined || body.telegramChatId === null
+      ? ""
+      : String(body.telegramChatId).trim();
+
+  if (discordWebhookUrl && !DISCORD_WEBHOOK_RE.test(discordWebhookUrl)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_webhook_url",
+      message:
+        "discordWebhookUrl must match https://discord.com/api/webhooks/<id>/<token> (or discordapp.com)."
+    };
+  }
+
+  if (telegramChatId && !TELEGRAM_CHAT_ID_RE.test(telegramChatId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_telegram_chat_id",
+      message: "telegramChatId must be a numeric Telegram chat ID or @channel username."
+    };
+  }
+
+  const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
+  if (!discordWebhookUrl && !telegramChatId) {
+    return {
+      ok: false,
+      status: 400,
+      code: "missing_destination",
+      message: "Provide at least one alert destination: discordWebhookUrl or telegramChatId."
+    };
+  }
+
+  const minGrossEdgePct =
+    body.minGrossEdgePct === undefined || body.minGrossEdgePct === ""
+      ? 0.5
+      : Number(body.minGrossEdgePct);
+  if (!Number.isFinite(minGrossEdgePct) || minGrossEdgePct < -50 || minGrossEdgePct > 100) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_min_gross_edge",
+      message: "minGrossEdgePct must be a valid percentage."
+    };
+  }
+
+  const minMidSpreadPct =
+    body.minMidSpreadPct === undefined || body.minMidSpreadPct === ""
+      ? 2.0
+      : Number(body.minMidSpreadPct);
+  if (!Number.isFinite(minMidSpreadPct) || minMidSpreadPct < 0 || minMidSpreadPct > 100) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_min_mid_spread",
+      message: "minMidSpreadPct must be between 0 and 100."
+    };
+  }
+
+  const minConfidence =
+    body.minConfidence === undefined || body.minConfidence === ""
+      ? 75
+      : Number(body.minConfidence);
+  if (!Number.isFinite(minConfidence) || minConfidence < 65 || minConfidence > 100) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_min_confidence",
+      message: "minConfidence must be between 65 and 100."
+    };
+  }
+
+  const onlyArbs = Boolean(body.onlyArbs);
+  const query =
+    body.query === undefined || body.query === null
+      ? ""
+      : String(body.query).trim().slice(0, 100);
+
+  return {
+    ok: true,
+    config: {
+      discordWebhookUrl: discordWebhookUrl || null,
+      telegramChatId: telegramChatId || null,
+      minGrossEdgePct: round2(minGrossEdgePct),
+      minMidSpreadPct: round2(minMidSpreadPct),
+      minConfidence: Math.round(minConfidence),
+      onlyArbs,
+      query,
+      enabled
+    }
+  };
+}
+
+function matchesAlertSubscription(opp, sub) {
+  if (!sub || sub.enabled === false) return false;
+  const minConf = Number.isFinite(Number(sub.minConfidence)) ? Number(sub.minConfidence) : 75;
+  if (Number(opp.matchConfidence || 0) < minConf) return false;
+
+  const minGross = Number.isFinite(Number(sub.minGrossEdgePct)) ? Number(sub.minGrossEdgePct) : 0.5;
+  const minSpread = Number.isFinite(Number(sub.minMidSpreadPct)) ? Number(sub.minMidSpreadPct) : 2.0;
+
+  const passesArb = opp.isPureArb && Number(opp.grossEdgePct || 0) >= minGross;
+  const passesDiv = !sub.onlyArbs && Number(opp.midSpreadPct || 0) >= minSpread;
+  if (!passesArb && !passesDiv) return false;
+
+  const query = String(sub.query || "").trim().toLowerCase();
+  if (query) {
+    const haystack = `${opp.title || ""} ${opp.category || ""} ${opp.kalshi?.ticker || ""} ${opp.polymarket?.slug || ""}`.toLowerCase();
+    if (!haystack.includes(query)) return false;
+  }
+  return true;
+}
+
+function embedColorForOpp(opp) {
+  if (opp.isNetArb) return 0x34f5a6; // emerald net arb
+  if (opp.isPureArb) return 0xfbbf24; // gold gross arb
+  return 0x60a5fa; // divergence azure
+}
+
+export function formatDiscordEmbed(opp, { isTest = false, baseUrl = BASE_URL } = {}) {
+  const prefix = isTest ? "[TEST] " : "";
+  const badge = opp.isNetArb
+    ? `NET ARB +${opp.netEdgePct.toFixed(2)}%`
+    : opp.isPureArb
+      ? `GROSS ARB +${opp.grossEdgePct.toFixed(2)}%`
+      : `DIVERGENCE ${opp.midSpreadPct.toFixed(1)}%`;
+  const aprText = opp.annualizedApr != null ? `${opp.annualizedApr.toFixed(1)}% APR` : "n/a";
+  const daysText = opp.daysToClose != null ? `${opp.daysToClose}d` : "n/a";
+
+  return {
+    username: "CrossArb Scanner",
+    embeds: [
+      {
+        title: `${prefix}[${badge}] ${truncateText(opp.title, 180)}`,
+        url: opp.polymarket?.url || baseUrl,
+        description: `**${opp.directionLabel}** · Confidence **${opp.matchConfidence}%** (\`${opp.matchedBy}\`)\n[Polymarket](${opp.polymarket?.url || baseUrl}) · [Kalshi (${opp.kalshi?.ticker || "market"})](${opp.kalshi?.url || baseUrl}) · [CrossArb Desk](${baseUrl})`,
+        color: embedColorForOpp(opp),
+        fields: [
+          {
+            name: `Polymarket (${opp.polyLegOutcome} Ask)`,
+            value: `$${Number(opp.polyLegPrice).toFixed(3)}`,
+            inline: true
+          },
+          {
+            name: `Kalshi (${opp.kalshiLegOutcome} Ask)`,
+            value: `$${Number(opp.kalshiLegPrice).toFixed(3)}`,
+            inline: true
+          },
+          {
+            name: "Combined Cost",
+            value: `$${Number(opp.bestCost).toFixed(3)} (Fee $${Number(opp.estimatedFee).toFixed(2)})`,
+            inline: true
+          },
+          {
+            name: "Gross / Net Edge",
+            value: `${opp.grossEdgePct >= 0 ? "+" : ""}${opp.grossEdgePct.toFixed(2)}% / ${opp.netEdgePct >= 0 ? "+" : ""}${opp.netEdgePct.toFixed(2)}%`,
+            inline: true
+          },
+          {
+            name: "Mid Spread",
+            value: `${opp.midSpreadPct.toFixed(2)}%`,
+            inline: true
+          },
+          {
+            name: "Horizon / APR",
+            value: `${daysText} · ${aprText}`,
+            inline: true
+          }
+        ],
+        footer: {
+          text: `CrossArb v${VERSION} · ${baseUrl} · Verify UMA vs Kalshi rules before trading`
+        },
+        timestamp: new Date().toISOString()
+      }
+    ]
+  };
+}
+
+export function formatTelegramHtml(
+  opp,
+  { isTest = false, publicChannel = false, baseUrl = BASE_URL } = {}
+) {
+  const badge = opp.isNetArb
+    ? `NET ARB +${opp.netEdgePct.toFixed(2)}%`
+    : opp.isPureArb
+      ? `GROSS ARB +${opp.grossEdgePct.toFixed(2)}%`
+      : `DIVERGENCE ${opp.midSpreadPct.toFixed(1)}%`;
+  const lines = [
+    `${isTest ? "[TEST] " : ""}⚡ <b>CROSSARB · ${escapeHtml(badge)}</b>`,
+    `<b>${escapeHtml(truncateText(opp.title, 200))}</b>`,
+    `🧭 <b>${escapeHtml(opp.directionLabel)}</b>`,
+    `💵 Poly ${escapeHtml(opp.polyLegOutcome)}: <code>$${Number(opp.polyLegPrice).toFixed(3)}</code> · Kalshi ${escapeHtml(opp.kalshiLegOutcome)}: <code>$${Number(opp.kalshiLegPrice).toFixed(3)}</code>`,
+    `🧮 Cost: <code>$${Number(opp.bestCost).toFixed(3)}</code> (est. fee <code>$${Number(opp.estimatedFee).toFixed(2)}</code>) · Gross <b>${opp.grossEdgePct >= 0 ? "+" : ""}${opp.grossEdgePct.toFixed(2)}%</b> · Net <b>${opp.netEdgePct >= 0 ? "+" : ""}${opp.netEdgePct.toFixed(2)}%</b>`,
+    `📐 Mid Spread: <code>${opp.midSpreadPct.toFixed(2)}%</code> · Confidence: <b>${opp.matchConfidence}%</b> (<code>${escapeHtml(opp.matchedBy)}</code>)`
+  ];
+  if (publicChannel) {
+    lines.push("");
+    lines.push(`Real-time Discord/TG alerts + Pro API ($7/wk USDC): ${baseUrl}`);
+  } else {
+    lines.push(
+      `🔗 <a href="${escapeHtml(opp.polymarket?.url || baseUrl)}">Polymarket</a> · <a href="${escapeHtml(opp.kalshi?.url || baseUrl)}">Kalshi</a> · <a href="${escapeHtml(baseUrl)}">CrossArb</a>`
+    );
+  }
+  return lines.join("\n");
+}
+
+async function sendDiscordWebhook(webhookUrl, opp, { isTest = false, baseUrl = BASE_URL } = {}) {
+  if (!DISCORD_WEBHOOK_RE.test(String(webhookUrl || ""))) {
+    return { channel: "discord", delivered: false, httpStatus: null, error: "Invalid Discord webhook URL" };
+  }
+  const payload = formatDiscordEmbed(opp, { isTest, baseUrl });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await globalThis.fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": USER_AGENT
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      let detail = "";
+      try {
+        detail = (await response.text()).slice(0, 160);
+      } catch {
+        /* ignore */
+      }
+      return {
+        channel: "discord",
+        delivered: false,
+        httpStatus: response.status,
+        error: detail || `Discord HTTP ${response.status}`
+      };
+    }
+    return { channel: "discord", delivered: true, httpStatus: response.status };
+  } catch (error) {
+    return {
+      channel: "discord",
+      delivered: false,
+      httpStatus: null,
+      error: String(error?.message || error).slice(0, 160)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendTelegramMessage(botToken, chatId, html) {
+  if (!botToken) {
+    return {
+      channel: "telegram",
+      delivered: false,
+      httpStatus: null,
+      error: "CROSSARB_TG_BOT_TOKEN is not configured on this deployment."
+    };
+  }
+  const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await globalThis.fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": USER_AGENT
+      },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: html,
+        parse_mode: "HTML",
+        disable_web_page_preview: true
+      }),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      let detail = "";
+      try {
+        detail = (await response.text()).slice(0, 160);
+      } catch {
+        /* ignore */
+      }
+      return {
+        channel: "telegram",
+        delivered: false,
+        httpStatus: response.status,
+        error: detail || `Telegram HTTP ${response.status}`
+      };
+    }
+    return { channel: "telegram", delivered: true, httpStatus: response.status };
+  } catch (error) {
+    return {
+      channel: "telegram",
+      delivered: false,
+      httpStatus: null,
+      error: String(error?.message || error).slice(0, 160)
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function dispatchAlertToSubscriber(sub, opp, env, { isTest = false } = {}) {
+  const baseUrl = env.PUBLIC_BASE_URL || BASE_URL;
+  const results = [];
+  if (sub.discordWebhookUrl) {
+    results.push(await sendDiscordWebhook(sub.discordWebhookUrl, opp, { isTest, baseUrl }));
+  }
+  if (sub.telegramChatId) {
+    const html = formatTelegramHtml(opp, { isTest, publicChannel: false, baseUrl });
+    results.push(await sendTelegramMessage(env.CROSSARB_TG_BOT_TOKEN, sub.telegramChatId, html));
+  }
+  return results;
+}
+
+async function handleGetProAlerts(request, env) {
+  const auth = await authenticate(request, env);
+  if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+
+  const subId = await deriveSubId(auth.key);
+  const raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  let alert = null;
+  if (raw) {
+    try {
+      alert = JSON.parse(raw);
+    } catch {
+      alert = null;
+    }
+  }
+  return jsonResponse({
+    ok: true,
+    subId,
+    configured: Boolean(alert),
+    storage: storageMode(env),
+    telegramBotAvailable: Boolean(env.CROSSARB_TG_BOT_TOKEN),
+    expiresAt: new Date(auth.payload.exp * 1000).toISOString(),
+    alert
+  });
+}
+
+async function handleSaveProAlerts(request, env) {
+  const auth = await authenticate(request, env);
+  if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+
+  let body;
+  try {
+    body = await readJson(request);
+  } catch (error) {
+    return errorResponse(error.status || 400, error.code || "invalid_json", error.message);
+  }
+
+  const validated = validateAlertInput(body);
+  if (!validated.ok) {
+    return errorResponse(validated.status, validated.code, validated.message);
+  }
+
+  const subId = await deriveSubId(auth.key);
+  const now = nowSec();
+  const ttl = Math.max(60, auth.payload.exp - now);
+  const record = {
+    subId,
+    ...validated.config,
+    tier: auth.payload.t,
+    exp: auth.payload.exp,
+    updatedAt: now
+  };
+  await kvPut(env, `${ALERT_SUB_PREFIX}${subId}`, record, { expirationTtl: ttl });
+
+  return jsonResponse({
+    ok: true,
+    subId,
+    configured: true,
+    storage: storageMode(env),
+    telegramBotAvailable: Boolean(env.CROSSARB_TG_BOT_TOKEN),
+    expiresAt: new Date(auth.payload.exp * 1000).toISOString(),
+    alert: record
+  });
+}
+
+async function handleDeleteProAlerts(request, env) {
+  const auth = await authenticate(request, env);
+  if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+
+  const subId = await deriveSubId(auth.key);
+  await kvDelete(env, `${ALERT_SUB_PREFIX}${subId}`);
+  return jsonResponse({
+    ok: true,
+    subId,
+    deleted: true,
+    storage: storageMode(env)
+  });
+}
+
+async function handleTestProAlerts(request, env) {
+  const auth = await authenticate(request, env);
+  if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+
+  const subId = await deriveSubId(auth.key);
+  const raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  if (!raw) {
+    return errorResponse(
+      404,
+      "alert_not_configured",
+      "Save a Discord webhook URL or Telegram chat ID via POST /api/pro/alerts before sending a test alert."
+    );
+  }
+
+  let sub;
+  try {
+    sub = JSON.parse(raw);
+  } catch {
+    return errorResponse(500, "corrupt_alert_config", "Stored alert config could not be read.");
+  }
+
+  const testOpp = {
+    id: `test:${subId}`,
+    title: "CrossArb Test Alert — Will the Fed increase interest rates by 25 bps after the January 2027 meeting?",
+    category: "macro",
+    opportunityType: "ARB_GROSS",
+    tags: ["ARB", "FEE_SENSITIVE"],
+    isPureArb: true,
+    isNetArb: false,
+    isDivergence: false,
+    direction: "KALSHI_YES_POLY_NO",
+    directionLabel: "Buy Kalshi YES + Poly NO",
+    polyLegOutcome: "NO",
+    polyLegPrice: 0.25,
+    kalshiLegOutcome: "YES",
+    kalshiLegPrice: 0.74,
+    bestCost: 0.99,
+    estimatedFee: 0.02,
+    netCost: 1.01,
+    grossProfit: 0.01,
+    grossEdgePct: 1.01,
+    netProfit: -0.01,
+    netEdgePct: -0.99,
+    midSpreadPct: 1.5,
+    daysToClose: 45,
+    annualizedApr: 8.19,
+    matchConfidence: 98,
+    matchedBy: "exact_fed_bucket",
+    polymarket: { url: "https://polymarket.com" },
+    kalshi: { ticker: "KXFEDDECISION-27JAN-H25", url: "https://kalshi.com/markets/kxfeddecision" }
+  };
+
+  const results = await dispatchAlertToSubscriber(sub, testOpp, env, { isTest: true });
+  const delivered = results.some((r) => r.delivered);
+  const primary = results.find((r) => r.delivered) || results[0] || { httpStatus: null };
+
+  return jsonResponse(
+    {
+      ok: delivered,
+      subId,
+      delivered,
+      httpStatus: primary.httpStatus ?? null,
+      results
+    },
+    delivered ? 200 : 502
+  );
+}
+
+export async function scheduled(event = {}, env = {}, ctx = {}) {
+  const now = nowSec();
+  const baseUrl = env.PUBLIC_BASE_URL || BASE_URL;
+  const summary = {
+    ok: true,
+    now,
+    storage: storageMode(env),
+    pairsScanned: 0,
+    activeSubscribers: 0,
+    expiredSkipped: 0,
+    alertsSent: 0,
+    duplicatesSkipped: 0,
+    publicChannelPosted: false,
+    publicChannelRateLimited: false,
+    errors: []
+  };
+
+  let snapshot;
+  try {
+    snapshot = await loadSnapshot(env);
+  } catch (error) {
+    summary.ok = false;
+    summary.errors.push(`snapshot: ${String(error?.message || error).slice(0, 160)}`);
+    return summary;
+  }
+
+  const opps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities : [];
+  summary.pairsScanned = opps.length;
+
+  const subKeys = await kvListKeys(env, ALERT_SUB_PREFIX);
+  const activeSubs = [];
+  for (const key of subKeys) {
+    const raw = await kvGet(env, key);
+    if (!raw) continue;
+    let sub;
+    try {
+      sub = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!Number.isFinite(Number(sub.exp)) || Number(sub.exp) <= now) {
+      summary.expiredSkipped += 1;
+      continue;
+    }
+    if (sub.enabled === false) continue;
+    if (!sub.discordWebhookUrl && !sub.telegramChatId) continue;
+    activeSubs.push(sub);
+  }
+  summary.activeSubscribers = activeSubs.length;
+
+  if (activeSubs.length > 0 && opps.length > 0) {
+    const perSubSent = new Map();
+    let processed = 0;
+
+    for (const opp of opps) {
+      if (processed >= MAX_OPPS_PER_TICK) break;
+      const matchingSubs = activeSubs.filter((sub) => {
+        const sentCount = perSubSent.get(sub.subId) || 0;
+        if (sentCount >= MAX_ALERTS_PER_SUB_PER_TICK) return false;
+        return matchesAlertSubscription(opp, sub);
+      });
+      if (!matchingSubs.length) continue;
+
+      const seenKey = `${ALERT_SEEN_PREFIX}${opp.id}`;
+      if (await kvGet(env, seenKey)) {
+        summary.duplicatesSkipped += 1;
+        continue;
+      }
+
+      let sentForOpp = 0;
+      for (const sub of matchingSubs) {
+        const results = await dispatchAlertToSubscriber(sub, opp, env, { isTest: false });
+        for (const res of results) {
+          if (res.delivered) {
+            sentForOpp += 1;
+            summary.alertsSent += 1;
+            perSubSent.set(sub.subId, (perSubSent.get(sub.subId) || 0) + 1);
+          } else if (res.error) {
+            summary.errors.push(`${sub.subId}:${res.channel}: ${res.error}`);
+          }
+        }
+      }
+
+      if (sentForOpp > 0) {
+        await kvPut(env, seenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+        processed += 1;
+      }
+    }
+  }
+
+  // Optional public Telegram channel funnel (max 1 post per 60m)
+  if (env.PUBLIC_TG_CHANNEL_ID && env.CROSSARB_TG_BOT_TOKEN && opps.length > 0) {
+    const lastTsRaw = await kvGet(env, PUBLIC_CHANNEL_LAST_TS_KEY);
+    const lastTs = lastTsRaw ? Number(lastTsRaw) : 0;
+    if (lastTs && now - lastTs < PUBLIC_CHANNEL_COOLDOWN_SECONDS) {
+      summary.publicChannelRateLimited = true;
+    } else {
+      for (const opp of opps) {
+        if (!opp.isPureArb && opp.midSpreadPct < 3.0) continue;
+        const pubSeenKey = `${PUBLIC_SEEN_PREFIX}${opp.id}`;
+        if (await kvGet(env, pubSeenKey)) continue;
+        const html = formatTelegramHtml(opp, { isTest: false, publicChannel: true, baseUrl });
+        const res = await sendTelegramMessage(
+          env.CROSSARB_TG_BOT_TOKEN,
+          env.PUBLIC_TG_CHANNEL_ID,
+          html
+        );
+        if (res.delivered) {
+          summary.publicChannelPosted = true;
+          await kvPut(env, PUBLIC_CHANNEL_LAST_TS_KEY, String(now), { expirationTtl: 24 * 3600 });
+          await kvPut(env, pubSeenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+        } else if (res.error) {
+          summary.errors.push(`public_channel: ${res.error}`);
+        }
+        break;
+      }
+    }
+  }
+
+  return summary;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP Spreads API & CSV Export                                       */
+/* ------------------------------------------------------------------ */
+
+function intParam(value, fallback, min, max) {
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function filterOpportunities(opps, params) {
+  const tab = String(params.get("tab") || params.get("type") || "all").trim().toLowerCase();
+  const category = String(params.get("category") || "").trim().toLowerCase();
+  const query = String(params.get("query") || "").trim().toLowerCase();
+  const minConfidence = Number(params.get("minConfidence") || 0) || 0;
+  const minGrossEdgeRaw = params.get("minGrossEdge");
+  const minNetEdgeRaw = params.get("minNetEdge");
+  const minMidSpread = Number(params.get("minMidSpread") || 0) || 0;
+
+  return opps.filter((o) => {
+    if (tab === "arb" || tab === "arbs" || tab === "pure_arb") {
+      if (!o.isPureArb) return false;
+    } else if (tab === "net_arb") {
+      if (!o.isNetArb) return false;
+    } else if (tab === "divergence" || tab === "divergences") {
+      if (!o.isDivergence) return false;
+    }
+    if (category && o.category !== category) return false;
+    if (minConfidence && o.matchConfidence < minConfidence) return false;
+    if (minGrossEdgeRaw !== null && minGrossEdgeRaw !== "" && Number.isFinite(Number(minGrossEdgeRaw))) {
+      if (o.grossEdgePct < Number(minGrossEdgeRaw)) return false;
+    }
+    if (minNetEdgeRaw !== null && minNetEdgeRaw !== "" && Number.isFinite(Number(minNetEdgeRaw))) {
+      if (o.netEdgePct < Number(minNetEdgeRaw)) return false;
+    }
+    if (minMidSpread && o.midSpreadPct < minMidSpread) return false;
+    if (query) {
+      const hay = `${o.title} ${o.category} ${o.matchedBy} ${o.kalshi?.ticker || ""} ${o.polymarket?.slug || ""}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+}
+
+function csvCell(value) {
+  const str = String(value ?? "");
+  if (/[",\n\r]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+  return str;
+}
+
+function csvResponse(opps) {
+  const cols = [
+    "rank",
+    "opportunityType",
+    "category",
+    "title",
+    "directionLabel",
+    "polyLegOutcome",
+    "polyLegPrice",
+    "kalshiLegOutcome",
+    "kalshiLegPrice",
+    "bestCost",
+    "estimatedFee",
+    "netCost",
+    "grossEdgePct",
+    "netEdgePct",
+    "midSpreadPct",
+    "daysToClose",
+    "annualizedApr",
+    "matchConfidence",
+    "matchedBy",
+    "kalshiTicker",
+    "polymarketUrl",
+    "kalshiUrl"
+  ];
+  const rows = [cols.join(",")];
+  for (const o of opps) {
+    const vals = {
+      ...o,
+      kalshiTicker: o.kalshi?.ticker || "",
+      polymarketUrl: o.polymarket?.url || "",
+      kalshiUrl: o.kalshi?.url || ""
+    };
+    rows.push(cols.map((c) => csvCell(vals[c])).join(","));
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  return new Response(rows.join("\n"), {
+    status: 200,
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="crossarb-spreads-${date}.csv"`,
+      "cache-control": "no-store",
+      ...CORS
+    }
+  });
+}
+
+async function handleSpreads(request, env, { pro = false } = {}) {
+  const url = new URL(request.url);
+  let auth = null;
+  if (pro) {
+    auth = await authenticate(request, env);
+    if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await getSnapshot(env);
+  } catch (error) {
+    return errorResponse(
+      502,
+      "upstream_unavailable",
+      "Polymarket or Kalshi public data is temporarily unavailable. Try again in a moment.",
+      { detail: String(error?.message || error).slice(0, 180) }
+    );
+  }
+
+  const limit = pro
+    ? intParam(url.searchParams.get("limit"), 100, 1, 100)
+    : intParam(url.searchParams.get("limit"), 10, 1, 10);
+
+  let matched;
+  if (pro) {
+    matched = filterOpportunities(snapshot.opportunities, url.searchParams);
+  } else {
+    const freeParams = new URLSearchParams();
+    const tab = url.searchParams.get("tab") || url.searchParams.get("type");
+    if (tab) freeParams.set("tab", tab);
+    const query = url.searchParams.get("query");
+    if (query) freeParams.set("query", query);
+    matched = filterOpportunities(snapshot.opportunities, freeParams);
+  }
+
+  const selected = matched.slice(0, limit);
+  const format = String(url.searchParams.get("format") || "json").toLowerCase();
+  if (pro && format === "csv") {
+    return csvResponse(selected);
+  }
+
+  const body = {
+    ok: true,
+    service: SERVICE,
+    version: VERSION,
+    tier: pro ? auth.payload.t : "free",
+    fetchedAt: snapshot.fetchedAt,
+    elapsedMs: snapshot.elapsedMs,
+    stats: {
+      ...snapshot.stats,
+      matched: matched.length,
+      returned: selected.length,
+      available: snapshot.opportunities.length
+    },
+    sources: snapshot.sources,
+    count: selected.length,
+    opportunities: selected,
+    disclaimer:
+      "Public read-only cross-venue prediction market analytics. Verify UMA vs Kalshi resolution rules before trading. Not financial advice."
+  };
+
+  if (pro) {
+    body.key = {
+      tier: auth.payload.t,
+      chain: auth.payload.chain || null,
+      issuedAt: auth.payload.iat ? new Date(auth.payload.iat * 1000).toISOString() : null,
+      expiresAt: new Date(auth.payload.exp * 1000).toISOString()
+    };
+  } else {
+    body.upgrade = {
+      message: "Free tier returns top 10 matched opportunities. Unlock up to 100 pairs, CSV export, and real-time Discord/TG push alerts with Base/Solana USDC.",
+      plans: PLANS,
+      activate: "POST /api/activate with { chain, txHash }",
+      proEndpoint: "GET /api/pro/spreads"
+    };
+  }
+
+  return jsonResponse(body, 200, {
+    "cache-control": pro ? "no-store" : "public, max-age=15"
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* MCP (JSON-RPC 2.0, Streamable HTTP 2025-03-26) — 3 Tools            */
+/* ------------------------------------------------------------------ */
+
+const MCP_TOOLS = [
+  {
+    name: "get_cross_venue_arbs",
+    description:
+      "Free top-10 live Polymarket vs Kalshi matched arbitrage opportunities and >=2% probability divergences with exact Kalshi taker fee & net edge math.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 10,
+          description: "Maximum matched opportunities to return (1-10)."
+        },
+        tab: {
+          type: "string",
+          enum: ["all", "arb", "divergence"],
+          description: "Filter view: all matched, pure arbs (< $1 combined cost), or divergences (>= 2% mid spread)."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "search_matched_markets",
+    description:
+      "Free keyword search across strictly matched Polymarket and Kalshi prediction markets (e.g., 'Fed', 'Rubio', 'recession', 'NBA', '49ers').",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          description: "Keyword to search across matched titles, tickers, and categories."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 10,
+          description: "Maximum results to return (1-10)."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "get_pro_cross_venue_arbs",
+    description:
+      "Full CrossArb Pro feed: up to 100 matched Polymarket vs Kalshi opportunities with category, edge, mid-spread, confidence, and keyword filters. Requires an arb_... Pro key.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        type: { type: "string", enum: ["all", "arb", "net_arb", "divergence"] },
+        category: { type: "string", enum: ["macro", "politics", "sports", "crypto", "other"] },
+        minConfidence: { type: "number", minimum: 65, maximum: 100 },
+        minGrossEdge: { type: "number" },
+        minNetEdge: { type: "number" },
+        minMidSpread: { type: "number", minimum: 0 },
+        query: { type: "string" },
+        apiKey: {
+          type: "string",
+          description: "CrossArb Pro key (arb_...). Can also be sent via Authorization: Bearer arb_..."
+        }
+      },
+      additionalProperties: false
+    }
+  }
+];
+
+function mcpOk(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function mcpErr(id, code, message, data) {
+  const error = { code, message };
+  if (data !== undefined) error.data = data;
+  return { jsonrpc: "2.0", id, error };
+}
+
+function mcpToolResult(payload, isError = false) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+    isError
+  };
+}
+
+async function mcpHandle(message, request, env) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    return mcpErr(null, -32600, "Invalid Request");
+  }
+  const { id = null, method, params = {} } = message;
+
+  if (method === "notifications/initialized") return null;
+  if (method === "initialize") {
+    return mcpOk(id, {
+      protocolVersion: "2025-03-26",
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: SERVICE, version: VERSION },
+      instructions:
+        "CrossArb scans live Polymarket and Kalshi prediction markets for strictly matched arbitrage spreads (YES+NO < $1) and >=2% probability divergences. Use get_cross_venue_arbs or search_matched_markets for free, or get_pro_cross_venue_arbs with a CrossArb Pro key (arb_...)."
+    });
+  }
+  if (method === "ping") return mcpOk(id, {});
+  if (method === "tools/list") return mcpOk(id, { tools: MCP_TOOLS });
+
+  if (method === "tools/call") {
+    const name = params?.name;
+    const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+    if (
+      name !== "get_cross_venue_arbs" &&
+      name !== "search_matched_markets" &&
+      name !== "get_pro_cross_venue_arbs"
+    ) {
+      return mcpErr(id, -32602, `Unknown tool: ${String(name)}`);
+    }
+
+    let snapshot;
+    try {
+      snapshot = await getSnapshot(env);
+    } catch {
+      return mcpErr(id, -32603, "Polymarket or Kalshi public data is temporarily unavailable.");
+    }
+
+    if (name === "get_cross_venue_arbs") {
+      const limit = intParam(args.limit, 10, 1, 10);
+      const filterParams = new URLSearchParams();
+      if (args.tab) filterParams.set("tab", String(args.tab));
+      const opps = filterOpportunities(snapshot.opportunities, filterParams).slice(0, limit);
+      return mcpOk(
+        id,
+        mcpToolResult({
+          tier: "free",
+          count: opps.length,
+          stats: snapshot.stats,
+          opportunities: opps
+        })
+      );
+    }
+
+    if (name === "search_matched_markets") {
+      const query = String(args.query || "").trim();
+      if (!query) {
+        return mcpErr(id, -32602, "query parameter is required for search_matched_markets.");
+      }
+      const limit = intParam(args.limit, 10, 1, 10);
+      const filterParams = new URLSearchParams({ query });
+      const opps = filterOpportunities(snapshot.opportunities, filterParams).slice(0, limit);
+      return mcpOk(
+        id,
+        mcpToolResult({
+          tier: "free",
+          query,
+          count: opps.length,
+          stats: snapshot.stats,
+          opportunities: opps
+        })
+      );
+    }
+
+    // get_pro_cross_venue_arbs
+    const header = request.headers.get("authorization") || "";
+    const headerKey = header.match(/^Bearer\s+(arb_[A-Za-z0-9_\-.]+)$/i)?.[1];
+    const token = headerKey || String(args.apiKey || "");
+    if (!token) {
+      return mcpErr(
+        id,
+        -32001,
+        "A CrossArb Pro key is required. Send Authorization: Bearer arb_... or pass arguments.apiKey."
+      );
+    }
+    if (!env.SIGNING_SECRET) {
+      return mcpErr(id, -32603, "Pro auth is not configured on this deployment.");
+    }
+    const verified = await verifyKey(token, env.SIGNING_SECRET);
+    if (!verified.ok) {
+      return mcpErr(
+        id,
+        -32002,
+        verified.reason === "expired"
+          ? "This CrossArb key has expired."
+          : "This CrossArb key is invalid or tampered."
+      );
+    }
+
+    const filterParams = new URLSearchParams();
+    for (const key of [
+      "type",
+      "category",
+      "minConfidence",
+      "minGrossEdge",
+      "minNetEdge",
+      "minMidSpread",
+      "query"
+    ]) {
+      if (args[key] !== undefined && args[key] !== null && args[key] !== "") {
+        filterParams.set(key, String(args[key]));
+      }
+    }
+    const limit = intParam(args.limit, 100, 1, 100);
+    const opps = filterOpportunities(snapshot.opportunities, filterParams).slice(0, limit);
+    return mcpOk(
+      id,
+      mcpToolResult({
+        tier: verified.payload.t,
+        count: opps.length,
+        stats: snapshot.stats,
+        key: {
+          tier: verified.payload.t,
+          expiresAt: new Date(verified.payload.exp * 1000).toISOString()
+        },
+        opportunities: opps
+      })
+    );
+  }
+
+  return mcpErr(id, -32601, `Method not found: ${String(method)}`);
+}
+
+async function handleMcp(request, env) {
+  let body;
+  try {
+    body = await readJson(request);
+  } catch {
+    return jsonResponse(mcpErr(null, -32700, "Parse error"), 400);
+  }
+  if (Array.isArray(body)) {
+    const results = await Promise.all(body.map((message) => mcpHandle(message, request, env)));
+    const cleaned = results.filter((result) => result !== null);
+    if (!cleaned.length) return new Response(null, { status: 202, headers: CORS });
+    return jsonResponse(cleaned);
+  }
+  const result = await mcpHandle(body, request, env);
+  if (result === null) return new Response(null, { status: 202, headers: CORS });
+  return jsonResponse(result);
+}
+
+/* ------------------------------------------------------------------ */
+/* Discovery Documents                                                 */
+/* ------------------------------------------------------------------ */
+
+const OPENAPI = {
+  openapi: "3.1.0",
+  info: {
+    title: "CrossArb API",
+    version: VERSION,
+    description:
+      "Real-time Polymarket vs Kalshi (+ Limitless Base) cross-platform arbitrage & spread scanner with strict entity/date matching, exact Kalshi taker fee math, Discord/Telegram push alerts, and Base/Solana USDC Pro passes."
+  },
+  servers: [{ url: BASE_URL }],
+  paths: {
+    "/api/health": {
+      get: {
+        summary: "Service health & upstream status",
+        responses: { "200": { description: "Service is healthy" } }
+      }
+    },
+    "/api/spreads": {
+      get: {
+        summary: "Free top-10 matched Polymarket vs Kalshi spreads & arbs",
+        parameters: [
+          { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 10 } },
+          { name: "tab", in: "query", schema: { type: "string", enum: ["all", "arb", "divergence"] } },
+          { name: "query", in: "query", schema: { type: "string" } }
+        ],
+        responses: { "200": { description: "Matched opportunities envelope" } }
+      }
+    },
+    "/api/pro/spreads": {
+      get: {
+        summary: "Pro feed: up to 100 matched pairs, full filters & CSV export",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } },
+          { name: "type", in: "query", schema: { type: "string", enum: ["all", "arb", "net_arb", "divergence"] } },
+          { name: "category", in: "query", schema: { type: "string", enum: ["macro", "politics", "sports", "crypto", "other"] } },
+          { name: "minConfidence", in: "query", schema: { type: "number", minimum: 65, maximum: 100 } },
+          { name: "minGrossEdge", in: "query", schema: { type: "number" } },
+          { name: "minNetEdge", in: "query", schema: { type: "number" } },
+          { name: "minMidSpread", in: "query", schema: { type: "number", minimum: 0 } },
+          { name: "query", in: "query", schema: { type: "string" } },
+          { name: "format", in: "query", schema: { type: "string", enum: ["json", "csv"] } }
+        ],
+        responses: {
+          "200": { description: "Full matched spread table" },
+          "401": { description: "Missing, invalid, or expired Pro key" }
+        }
+      }
+    },
+    "/api/pro/alerts": {
+      get: { summary: "Get Pro push alert config", security: [{ bearerAuth: [] }], responses: { "200": { description: "Alert config" } } },
+      post: { summary: "Save Discord Webhook or Telegram push alert config", security: [{ bearerAuth: [] }], responses: { "200": { description: "Saved" } } },
+      delete: { summary: "Delete Pro push alert config", security: [{ bearerAuth: [] }], responses: { "200": { description: "Deleted" } } }
+    },
+    "/api/pro/alerts/test": {
+      post: { summary: "Send live formatted test alert to Discord/Telegram", security: [{ bearerAuth: [] }], responses: { "200": { description: "Test delivered" } } }
+    },
+    "/api/activate": {
+      post: {
+        summary: "Verify Base or Solana USDC payment ($7/7d or $19/30d) and mint an arb_... Pro key",
+        responses: {
+          "200": { description: "Signed Pro key" },
+          "402": { description: "Insufficient USDC amount" },
+          "422": { description: "Wrong recipient, failed, or stale tx" }
+        }
+      }
+    },
+    "/mcp": {
+      post: {
+        summary: "Streamable HTTP MCP 2025-03-26 endpoint",
+        description: "Tools: get_cross_venue_arbs (free), search_matched_markets (free), get_pro_cross_venue_arbs (Pro key).",
+        responses: { "200": { description: "JSON-RPC 2.0 response" } }
+      }
+    }
+  },
+  components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: "http",
+        scheme: "bearer",
+        bearerFormat: "arb_<payload>.<signature>"
+      }
+    }
+  }
+};
+
+const LLMS_TXT = [
+  "# CrossArb",
+  "",
+  "> Real-time Polymarket vs Kalshi (+ Limitless Base) cross-platform arbitrage & spread scanner.",
+  "",
+  "CrossArb performs strict structured entity, date, and bucket matching across Polymarket and Kalshi,",
+  "computes exact Dutch-book combined costs (YES_ask + NO_ask), estimates Kalshi's dynamic taker fee",
+  "(ceil_cent(0.07 * P * (1 - P))), and surfaces both pure arbs (< $1.00) and >= 2% probability divergences.",
+  "",
+  "## Endpoints",
+  "",
+  `- GET ${BASE_URL}/api/health — service health & upstream status`,
+  `- GET ${BASE_URL}/api/spreads — free top-10 matched opportunities`,
+  `- GET ${BASE_URL}/api/pro/spreads — Pro feed (up to 100 pairs, filters, CSV)`,
+  `- GET/POST/DELETE ${BASE_URL}/api/pro/alerts — Pro Discord Webhook & Telegram push alerts (*/3 * * * * cron)`,
+  `- POST ${BASE_URL}/api/pro/alerts/test — send formatted test alert`,
+  `- POST ${BASE_URL}/api/activate — verify Base/Solana USDC tx and issue arb_... Pro key`,
+  `- POST ${BASE_URL}/mcp — MCP JSON-RPC 2.0 server (get_cross_venue_arbs, search_matched_markets, get_pro_cross_venue_arbs)`,
+  `- GET ${BASE_URL}/openapi.json — OpenAPI 3.1 schema`,
+  `- GET ${BASE_URL}/server.json — MCP Registry descriptor`,
+  "",
+  "## Pricing (Zero KYC, Zero Stripe)",
+  "",
+  "- 7 USDC -> 7-day Pro pass",
+  "- 19 USDC -> 30-day Pro pass",
+  "",
+  `Base USDC (${USDC_BASE}) payTo: ${PAY_BASE}`,
+  `Solana USDC (${USDC_SOL}) payTo: ${PAY_SOL}`,
+  ""
+].join("\n");
+
+const ROBOTS_TXT = [
+  "User-agent: *",
+  "Allow: /",
+  `Sitemap: ${BASE_URL}/sitemap.xml`,
+  ""
+].join("\n");
+
+const SITEMAP_XML = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  "  <url>",
+  `    <loc>${BASE_URL}/</loc>`,
+  "    <changefreq>hourly</changefreq>",
+  "    <priority>1.0</priority>",
+  "  </url>",
+  "</urlset>",
+  ""
+].join("\n");
+
+const SERVER_JSON = {
+  $schema: "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  name: "io.github.adityawirawan002/crossarb",
+  description:
+    "Polymarket vs Kalshi arbitrage & spread scanner API, MCP, and Discord/TG alerts (Base/Sol USDC).",
+  version: VERSION,
+  websiteUrl: BASE_URL,
+  remotes: [{ type: "streamable-http", url: `${BASE_URL}/mcp` }]
+};
+
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<rect width="64" height="64" rx="14" fill="#34f5a6"/>
+<path d="M18 44L30 20h4l12 24h-7l-2.4-5.2h-9.2L25 44h-7zm11.6-10.4h4.8L32 28.2l-2.4 5.4z" fill="#07090b"/>
+</svg>`;
+
+/* ------------------------------------------------------------------ */
+/* Router                                                              */
+/* ------------------------------------------------------------------ */
+
+const PAGE_HTML = "__PAGE_HTML__";
+
+export async function fetch(request, env = {}, ctx = {}) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+
+  try {
+    if (path === "/" || path === "/index.html") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for the dashboard.");
+      }
+      return new Response(PAGE_HTML, { status: 200, headers: HTML_HEADERS });
+    }
+
+    if (path === "/api" || path === "/api/") {
+      return jsonResponse({
+        ok: true,
+        service: SERVICE,
+        version: VERSION,
+        endpoints: {
+          health: "/api/health",
+          freeSpreads: "/api/spreads",
+          proSpreads: "/api/pro/spreads",
+          proAlerts: "/api/pro/alerts",
+          proAlertsTest: "POST /api/pro/alerts/test",
+          activate: "POST /api/activate",
+          mcp: "POST /mcp",
+          openapi: "/openapi.json",
+          llms: "/llms.txt",
+          serverJson: "/server.json"
+        }
+      });
+    }
+
+    if (path === "/api/health" || path === "/health") {
+      const kvBound = isKvBound(env);
+      return jsonResponse({
+        ok: true,
+        service: SERVICE,
+        version: VERSION,
+        now: new Date().toISOString(),
+        signingSecret: Boolean(env.SIGNING_SECRET),
+        replayProtection: kvBound,
+        storage: storageMode(env),
+        alerts: {
+          enabled: true,
+          cron: "*/3 * * * *",
+          telegramConfigured: Boolean(env.CROSSARB_TG_BOT_TOKEN),
+          publicChannelConfigured: Boolean(env.CROSSARB_TG_BOT_TOKEN && env.PUBLIC_TG_CHANNEL_ID)
+        },
+        snapshotTtlSeconds: Number(env.SNAPSHOT_TTL_SECONDS || 45),
+        upstreams: {
+          polymarket: POLY_MARKETS_URL,
+          kalshi: KALSHI_BASE_URL,
+          limitless: LIMITLESS_ACTIVE_URL,
+          baseRpc: BASE_RPCS[0],
+          solanaRpc: SOL_RPCS[0]
+        },
+        pricing: PLANS,
+        disclosure:
+          "Public read-only cross-venue prediction-market analytics. Not financial advice. No custody or execution."
+      });
+    }
+
+    if (path === "/api/spreads") {
+      if (request.method !== "GET") {
+        return errorResponse(405, "method_not_allowed", "Use GET for spreads.");
+      }
+      return handleSpreads(request, env, { pro: false });
+    }
+
+    if (path === "/api/pro/spreads") {
+      if (request.method !== "GET") {
+        return errorResponse(405, "method_not_allowed", "Use GET for Pro spreads.");
+      }
+      return handleSpreads(request, env, { pro: true });
+    }
+
+    if (path === "/api/pro/alerts") {
+      if (request.method === "GET") return handleGetProAlerts(request, env);
+      if (request.method === "POST") return handleSaveProAlerts(request, env);
+      if (request.method === "DELETE") return handleDeleteProAlerts(request, env);
+      return errorResponse(405, "method_not_allowed", "Use GET, POST, or DELETE for alerts.");
+    }
+
+    if (path === "/api/pro/alerts/test") {
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST to send a test alert.");
+      }
+      return handleTestProAlerts(request, env);
+    }
+
+    if (path === "/api/activate") {
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST to activate a pass.");
+      }
+      return handleActivate(request, env);
+    }
+
+    if (path === "/mcp") {
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
+      }
+      return handleMcp(request, env);
+    }
+
+    if (path === "/openapi.json") {
+      return jsonResponse(OPENAPI, 200, { "cache-control": "public, max-age=300" });
+    }
+    if (path === "/llms.txt") {
+      return textResponse(LLMS_TXT, "text/plain");
+    }
+    if (path === "/robots.txt") {
+      return textResponse(ROBOTS_TXT, "text/plain");
+    }
+    if (path === "/sitemap.xml") {
+      return textResponse(SITEMAP_XML, "application/xml");
+    }
+    if (path === "/server.json") {
+      return jsonResponse(SERVER_JSON, 200, { "cache-control": "public, max-age=300" });
+    }
+    if (path === "/favicon.svg") {
+      return new Response(FAVICON_SVG, {
+        status: 200,
+        headers: {
+          "content-type": "image/svg+xml",
+          "cache-control": "public, max-age=86400"
+        }
+      });
+    }
+
+    return errorResponse(404, "not_found", `No route for ${path}.`);
+  } catch (error) {
+    if (error?.status && error?.code) {
+      return errorResponse(error.status, error.code, error.message);
+    }
+    console.error("crossarb_unhandled", error?.stack || error?.message || String(error));
+    return errorResponse(500, "internal_error", "Unexpected error. Try again.");
+  }
+}
+
+export const exportsFetch = true;
+export const exportsScheduled = true;
+
+export default { fetch, scheduled };
