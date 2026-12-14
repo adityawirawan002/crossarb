@@ -1,5 +1,7 @@
 # CrossArb — Polymarket vs Kalshi Cross-Platform Arbitrage & Spread Scanner
 
+[![crossarb MCP server](https://glama.ai/mcp/servers/adityawirawan002/crossarb/badges/score.svg)](https://glama.ai/mcp/servers/adityawirawan002/crossarb)
+
 [![Glama MCP](https://glama.ai/mcp/servers/adityawirawan002/crossarb/badge)](https://glama.ai/mcp/servers/adityawirawan002/crossarb)
 
 Real-time **Polymarket vs Kalshi (+ Limitless Base)** cross-venue arbitrage & probability divergence scanner, Discord/Telegram push alert engine, and Streamable HTTP MCP server (`2025-03-26`). Zero runtime dependencies. Zero KYC. Zero Stripe.
