@@ -1003,3 +1003,42 @@ test("LIVE smoke: fetches real Polymarket + Kalshi markets and returns genuine m
     );
   }
 });
+
+test("recession matcher blocks compound and negated political-recession markets", () => {
+  const kalshiRec = {
+    venue: "kalshi",
+    id: "KXRECSSNBER-27",
+    seriesTicker: "KXRECSSNBER",
+    question: "Will there be a recession in 2027?",
+    subTitle: "Yes",
+    eventTitle: "US Recession 2027"
+  };
+  const polyCompoundNeg = {
+    venue: "polymarket",
+    id: "0x7792",
+    question:
+      "Will the Democrats sweep the House and Senate and the US not enter a recession by the end of 2027?",
+    subTitle: "Dem sweep; No recession",
+    eventTitle: "Dem sweep and US recession by end of 2027"
+  };
+  const polyAvoid = {
+    venue: "polymarket",
+    id: "0x7793",
+    question: "Will the US avoid a recession in 2027?",
+    subTitle: "",
+    eventTitle: ""
+  };
+  const polyClean = {
+    venue: "polymarket",
+    id: "0x7794",
+    question: "Will the US enter a recession in 2027?",
+    subTitle: "",
+    eventTitle: "US recession in 2027?"
+  };
+
+  assert.equal(scorePairMatch(polyCompoundNeg, kalshiRec), null);
+  assert.equal(scorePairMatch(polyAvoid, kalshiRec), null);
+  const cleanMatch = scorePairMatch(polyClean, kalshiRec);
+  assert.ok(cleanMatch);
+  assert.equal(cleanMatch.matchedBy, "exact_macro_recession");
+});

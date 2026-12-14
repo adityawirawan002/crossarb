@@ -1001,12 +1001,22 @@ function extractChampionshipSignature(market) {
 function extractRecessionSignature(market) {
   const ticker = String(market.id || "").toUpperCase();
   const series = String(market.seriesTicker || "").toUpperCase();
-  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
+  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
   const lower = combined.toLowerCase();
 
   const isKalshiRec = series === "KXRECSSNBER" || ticker.startsWith("KXRECSSNBER-");
+  const isNegatedRec =
+    /\b(not\s+(?:enter|be\s+in|have|fall\s+into)|no\s+recession|avoid\s+(?:a\s+)?recession|without\s+(?:a\s+)?recession|won't\s+enter|will\s+not\s+enter)\b/.test(
+      lower
+    );
+  const isCompoundRec =
+    /\b(and|or|sweep|senate|house|democrats?|republicans?|congress|election|president|trump|fed|fomc|rate|cut|hike|inflation|cpi|tariff|unemployment|s&p|sp\s*500|bitcoin|btc|war|before|while|unless|if\s+the)\b/.test(
+      lower
+    );
   const isTextRec =
     /\brecession\b/.test(lower) &&
+    !isNegatedRec &&
+    !isCompoundRec &&
     !/\b(uk|britain|germany|china|japan|canada|europe|eurozone|australia|global|world)\b/.test(lower);
 
   if (!isKalshiRec && !isTextRec) return null;
@@ -3409,20 +3419,20 @@ export async function fetch(request, env = {}, ctx = {}) {
       if (request.method !== "GET") {
         return errorResponse(405, "method_not_allowed", "Use GET for spreads.");
       }
-      return handleSpreads(request, env, { pro: false });
+      return await handleSpreads(request, env, { pro: false });
     }
 
     if (path === "/api/pro/spreads") {
       if (request.method !== "GET") {
         return errorResponse(405, "method_not_allowed", "Use GET for Pro spreads.");
       }
-      return handleSpreads(request, env, { pro: true });
+      return await handleSpreads(request, env, { pro: true });
     }
 
     if (path === "/api/pro/alerts") {
-      if (request.method === "GET") return handleGetProAlerts(request, env);
-      if (request.method === "POST") return handleSaveProAlerts(request, env);
-      if (request.method === "DELETE") return handleDeleteProAlerts(request, env);
+      if (request.method === "GET") return await handleGetProAlerts(request, env);
+      if (request.method === "POST") return await handleSaveProAlerts(request, env);
+      if (request.method === "DELETE") return await handleDeleteProAlerts(request, env);
       return errorResponse(405, "method_not_allowed", "Use GET, POST, or DELETE for alerts.");
     }
 
@@ -3430,21 +3440,21 @@ export async function fetch(request, env = {}, ctx = {}) {
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST to send a test alert.");
       }
-      return handleTestProAlerts(request, env);
+      return await handleTestProAlerts(request, env);
     }
 
     if (path === "/api/activate") {
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST to activate a pass.");
       }
-      return handleActivate(request, env);
+      return await handleActivate(request, env);
     }
 
     if (path === "/mcp") {
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
       }
-      return handleMcp(request, env);
+      return await handleMcp(request, env);
     }
 
     if (path === "/openapi.json") {
