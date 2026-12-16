@@ -1,5 +1,7 @@
 # CrossArb — Polymarket vs Kalshi Cross-Platform Arbitrage & Spread Scanner
 
+> **Agent Discovery:** Official MCP Registry [`org.dpdns.monis/crossarb`](https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Fcrossarb/versions/latest) · `npx -y crossarb-mcp` · [A2A 0.3.0 Agent Card](https://arb.monis.dpdns.org/.well-known/agent-card.json) · [Glama Connector](https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb) · [x402 Manifest](https://arb.monis.dpdns.org/.well-known/x402) · [AgentRoute](https://route.monis.dpdns.org/)
+
 > **Official MCP Registry:** [`org.dpdns.monis/crossarb`](https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Fcrossarb/versions/latest) · **Remote MCP (Streamable HTTP):** `https://arb.monis.dpdns.org/mcp` · **Glama:** [Connector](https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb)
 > **Quick Install (stdio):** `npx -y crossarb-mcp`
 > **1-Click Execution:** Need to rebalance USDC across Base, Polygon & Solana? Route non-custodially via [AgentRoute](https://route.monis.dpdns.org/?mode=bridge&fromChain=base&toChain=polygon&tokenIn=USDC&amount=250&src=crossarb-gh) (`org.dpdns.monis/agentroute`).
