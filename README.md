@@ -103,3 +103,7 @@ npm test
 ## License
 
 MIT — see [LICENSE](./LICENSE). Public read-only analytics only; not financial advice.
+
+## Native In-Band MCP x402 Settlement ($0.01 USDC/call)
+
+Autonomous AI agents can call `get_pro_cross_venue_arbs` on `https://arb.monis.dpdns.org/mcp` without an API key by passing `payWithX402: true` (to receive the Coinbase x402 v2 challenge in `_meta["x402/error"]`) and retrying with `params._meta["x402/payment"]` (or HTTP `PAYMENT-SIGNATURE`) settled atomically on Base or Solana USDC (also available directly over HTTP at `https://arb.monis.dpdns.org/api/x402/arbs`).
