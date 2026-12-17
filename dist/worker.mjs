@@ -25,12 +25,29 @@ const PAY_BASE = "0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C";
 const USDC_SOL = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const PAY_SOL = "AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA";
 
+const X402_FACILITATOR_URL = "https://facilitator.payai.network";
+const X402_FALLBACK_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+const X402_BASE_NETWORK_V2 = "eip155:8453";
+const X402_BASE_NETWORK_V1 = "base";
+const X402_SOL_NETWORK_V2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+const X402_SOL_NETWORK_V1 = "solana";
+const X402_BASE_ASSET_EXTRA = Object.freeze({ name: "USD Coin", version: "2" });
+const X402_MAX_TIMEOUT_SECONDS = 120;
+const X402_FEE_PAYER_TTL_MS = 5 * 60 * 1000;
+const X402_PRICE_ATOMIC = "10000";
+const X402_PRICE_USD = 0.01;
+const X402_RESOURCE_PATH = "/api/x402/arbs";
+const X402_REPLAY_TTL_SECONDS = 7 * 24 * 60 * 60;
+const X402_PRODUCT_DESCRIPTION =
+  "CrossArb Pro cross-venue arbitrage dataset: up to 100 matched Polymarket × Kalshi × Limitless pairs with exact Dutch-book cost, Kalshi taker fee math, APR and divergences.";
+
 const BASE_RPCS = [
   "https://base.publicnode.com",
   "https://mainnet.base.org",
   "https://base.llamarpc.com"
 ];
 const SOL_RPCS = [
+  "https://api.mainnet-beta.solana.com",
   "https://solana-rpc.publicnode.com",
   "https://solana.api.pocket.network"
 ];
@@ -44,6 +61,11 @@ const PASS_DAYS = 7;
 const PRO_DAYS = 30;
 const TX_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const KEY_PREFIX = "arb_";
+const CHECKOUT_TTL_SECONDS = 1800; // 30 minutes
+const BASE_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const BASE_TX_RE = /^0x[0-9a-fA-F]{64}$/;
+const SOLANA_TX_RE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 
 const PLANS = [
   {
@@ -67,7 +89,8 @@ const PLANS = [
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
-  "access-control-allow-headers": "content-type,authorization,mcp-protocol-version",
+  "access-control-allow-headers": "content-type,authorization,mcp-protocol-version,PAYMENT-SIGNATURE,X-PAYMENT",
+  "access-control-expose-headers": "PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE",
   "access-control-max-age": "86400"
 };
 
@@ -140,6 +163,33 @@ function formatUsdcRaw(raw) {
   return (Number(raw) / 10 ** USDC_DECIMALS).toFixed(2);
 }
 
+function formatExactUsdc(micros) {
+  const n = BigInt(micros);
+  const sign = n < 0n ? "-" : "";
+  const abs = n < 0n ? -n : n;
+  const whole = abs / 1_000_000n;
+  const frac = (abs % 1_000_000n).toString().padStart(6, "0");
+  return `${sign}${whole}.${frac}`;
+}
+
+function randomHex(byteLen) {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomMicroSuffix() {
+  const buf = new Uint32Array(1);
+  const range = 9999;
+  const maxUnbiased = Math.floor(0x100000000 / range) * range;
+  let v;
+  do {
+    crypto.getRandomValues(buf);
+    v = buf[0];
+  } while (v >= maxUnbiased);
+  return (v % range) + 1;
+}
+
 function b64urlEncode(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let binary = "";
@@ -174,6 +224,30 @@ async function hmacSha256(secret, message) {
   return new Uint8Array(signature);
 }
 
+async function hmacVerify(secret, message, signatureBytes) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  return await crypto.subtle.verify(
+    "HMAC",
+    key,
+    signatureBytes,
+    new TextEncoder().encode(message)
+  );
+}
+
+function getCheckoutSecret(env) {
+  return String(env?.PRO_HMAC_SECRET || env?.SIGNING_SECRET || "").trim();
+}
+
+function getSigningSecret(env) {
+  return String(env?.SIGNING_SECRET || env?.PRO_HMAC_SECRET || "").trim();
+}
+
 async function sha256Hex(message) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(message)));
   return [...new Uint8Array(digest)]
@@ -187,9 +261,16 @@ async function sha256Hex(message) {
 
 const memoryStore = new Map();
 let snapshotCache = { at: 0, data: null, promise: null };
+const x402ReplayStore = new Map();
+let x402FeePayerCache = { value: null, expiresAt: 0 };
 
 export function __resetMemoryStore() {
   memoryStore.clear();
+  x402ReplayStore.clear();
+}
+
+export function resetX402FeePayerCache() {
+  x402FeePayerCache = { value: null, expiresAt: 0 };
 }
 
 export function __resetSnapshotCache() {
@@ -354,8 +435,9 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function rpcRaw(url, method, params) {
+async function rpcRaw(url, method, params, fetchImpl = globalThis.fetch) {
   return fetchJson(url, {
+    fetchImpl,
     method: "POST",
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     headers: { "content-type": "application/json" },
@@ -363,12 +445,12 @@ async function rpcRaw(url, method, params) {
   });
 }
 
-async function rpcFirst(urls, method, params) {
+async function rpcFirst(urls, method, params, fetchImpl = globalThis.fetch) {
   let lastError = null;
   let sawNull = false;
   for (const url of urls) {
     try {
-      const body = await rpcRaw(url, method, params);
+      const body = await rpcRaw(url, method, params, fetchImpl);
       if (body?.error) {
         lastError = new Error(body.error.message || "RPC error");
         continue;
@@ -425,6 +507,140 @@ export async function verifyKey(token, secret, now = nowSec()) {
   return { ok: true, payload };
 }
 
+export async function signCheckoutToken(payload, secret) {
+  if (!secret) throw new Error("PRO_HMAC_SECRET or SIGNING_SECRET is required");
+  const payloadB64 = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const signature = await hmacSha256(secret, payloadB64);
+  return `${payloadB64}.${b64urlEncode(signature)}`;
+}
+
+export async function verifyCheckoutToken(token, secret, now = nowSec()) {
+  if (!token || typeof token !== "string") {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Invalid checkout token."
+    };
+  }
+  if (!secret) {
+    return {
+      ok: false,
+      status: 503,
+      code: "signing_secret_missing",
+      message: "Checkout verification is not configured."
+    };
+  }
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Malformed checkout token."
+    };
+  }
+  const [payloadB64, sigB64] = parts;
+  let signature;
+  try {
+    signature = b64urlDecode(sigB64);
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Malformed checkout token signature."
+    };
+  }
+  const validSig = await hmacVerify(secret, payloadB64, signature);
+  if (!validSig) {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Checkout token signature is invalid."
+    };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(payloadB64)));
+  } catch {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Malformed checkout token payload."
+    };
+  }
+  if (!payload || typeof payload !== "object" || payload.v !== 1) {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Unsupported checkout token version."
+    };
+  }
+  const planObj = PLANS.find((p) => p.id === payload.plan);
+  if (
+    typeof payload.id !== "string" ||
+    !payload.id.startsWith("pi_") ||
+    !["base", "solana"].includes(payload.chain) ||
+    !planObj ||
+    !Number.isSafeInteger(payload.exactAmountMicros) ||
+    !Number.isFinite(payload.iat) ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp <= payload.iat
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Invalid checkout token fields."
+    };
+  }
+  const baseMicros = Number(planObj.raw);
+  if (payload.exactAmountMicros < baseMicros + 1 || payload.exactAmountMicros > baseMicros + 9999) {
+    return {
+      ok: false,
+      status: 403,
+      code: "invalid_checkout_token",
+      message: "Checkout amount is out of range."
+    };
+  }
+  if (payload.payerAddress !== null && payload.payerAddress !== undefined) {
+    if (typeof payload.payerAddress !== "string") {
+      return {
+        ok: false,
+        status: 403,
+        code: "invalid_checkout_token",
+        message: "Invalid checkout payerAddress."
+      };
+    }
+    const validPayer =
+      payload.chain === "base"
+        ? BASE_ADDRESS_RE.test(payload.payerAddress) &&
+          payload.payerAddress === payload.payerAddress.toLowerCase()
+        : SOLANA_ADDRESS_RE.test(payload.payerAddress);
+    if (!validPayer) {
+      return {
+        ok: false,
+        status: 403,
+        code: "invalid_checkout_token",
+        message: "Invalid checkout payerAddress format."
+      };
+    }
+  }
+  if (now > payload.exp) {
+    return {
+      ok: false,
+      status: 410,
+      code: "intent_expired",
+      message: "This checkout intent has expired. Generate a fresh checkout amount before paying."
+    };
+  }
+  return { ok: true, payload, plan: planObj };
+}
+
 async function authenticate(request, env) {
   const header = request.headers.get("authorization") || "";
   const match = header.match(/^Bearer\s+(arb_[A-Za-z0-9_\-.]+)$/i);
@@ -436,7 +652,8 @@ async function authenticate(request, env) {
       message: "Provide a CrossArb Pro key as Authorization: Bearer arb_..."
     };
   }
-  if (!env.SIGNING_SECRET) {
+  const signingSecret = getSigningSecret(env);
+  if (!signingSecret) {
     return {
       ok: false,
       status: 503,
@@ -444,7 +661,7 @@ async function authenticate(request, env) {
       message: "Pro auth is not configured on this deployment."
     };
   }
-  const verified = await verifyKey(match[1], env.SIGNING_SECRET);
+  const verified = await verifyKey(match[1], signingSecret);
   if (!verified.ok) {
     return {
       ok: false,
@@ -1607,24 +1824,43 @@ const KALSHI_SERIES = [
   { series: "KXRECSSNBER", limit: 20 }
 ];
 
-async function fetchPolymarketMarkets() {
-  const map = new Map();
+async function mapWithConcurrency(tasks, limit = 5) {
+  const results = new Array(tasks.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), tasks.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < tasks.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = { status: "fulfilled", value: await tasks[index]() };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function buildPolymarketTasks(map) {
   const add = (raw, parentEvent = null) => {
     const norm = normalizePolymarket(raw, parentEvent);
     if (norm && !map.has(norm.id)) map.set(norm.id, norm);
   };
 
-  const requests = [
-    fetchJson(
-      `${POLY_MARKETS_URL}?active=true&closed=false&limit=150&order=volume24hr&ascending=false`,
-      { timeout: 8500 }
-    ).then((rows) => {
-      if (Array.isArray(rows)) {
-        for (const row of rows) add(row);
-      }
-      return true;
-    }),
-    ...POLY_SEARCH_QUERIES.map((q) =>
+  return [
+    () =>
+      fetchJson(
+        `${POLY_MARKETS_URL}?active=true&closed=false&limit=150&order=volume24hr&ascending=false`,
+        { timeout: 8500 }
+      ).then((rows) => {
+        if (Array.isArray(rows)) {
+          for (const row of rows) add(row);
+        }
+        return true;
+      }),
+    ...POLY_SEARCH_QUERIES.map((q) => () =>
       fetchJson(
         `${POLY_SEARCH_URL}?q=${encodeURIComponent(q)}&events_status=active`,
         { timeout: 9500 }
@@ -1640,24 +1876,16 @@ async function fetchPolymarketMarkets() {
         .catch(() => false)
     )
   ];
-
-  const results = await Promise.allSettled(requests);
-  const okCount = results.filter((r) => r.status === "fulfilled" && r.value).length;
-  if (okCount === 0 && map.size === 0) {
-    throw new Error("Polymarket Gamma API unavailable");
-  }
-  return [...map.values()];
 }
 
-async function fetchKalshiMarkets() {
-  const map = new Map();
+function buildKalshiTasks(map) {
   const add = (raw, parentEvent = null) => {
     const norm = normalizeKalshi(raw, parentEvent);
     if (norm && !map.has(norm.id)) map.set(norm.id, norm);
   };
 
-  const requests = [
-    ...KALSHI_SERIES.map(({ series, limit }) =>
+  return [
+    ...KALSHI_SERIES.map(({ series, limit }) => () =>
       fetchJson(
         `${KALSHI_BASE_URL}/markets?status=open&series_ticker=${encodeURIComponent(series)}&limit=${limit}`,
         { timeout: 8500 }
@@ -1669,27 +1897,21 @@ async function fetchKalshiMarkets() {
         })
         .catch(() => false)
     ),
-    fetchJson(
-      `${KALSHI_BASE_URL}/events?status=open&with_nested_markets=true&limit=100`,
-      { timeout: 9000 }
-    )
-      .then((body) => {
-        const events = Array.isArray(body?.events) ? body.events : [];
-        for (const ev of events) {
-          const mkts = Array.isArray(ev?.markets) ? ev.markets : [];
-          for (const m of mkts) add(m, ev);
-        }
-        return true;
-      })
-      .catch(() => false)
+    () =>
+      fetchJson(
+        `${KALSHI_BASE_URL}/events?status=open&with_nested_markets=true&limit=100`,
+        { timeout: 9000 }
+      )
+        .then((body) => {
+          const events = Array.isArray(body?.events) ? body.events : [];
+          for (const ev of events) {
+            const mkts = Array.isArray(ev?.markets) ? ev.markets : [];
+            for (const m of mkts) add(m, ev);
+          }
+          return true;
+        })
+        .catch(() => false)
   ];
-
-  const results = await Promise.allSettled(requests);
-  const okCount = results.filter((r) => r.status === "fulfilled" && r.value).length;
-  if (okCount === 0 && map.size === 0) {
-    throw new Error("Kalshi Public Trade API unavailable");
-  }
-  return [...map.values()];
 }
 
 async function fetchLimitlessMarketsOptional() {
@@ -1709,11 +1931,39 @@ async function fetchLimitlessMarketsOptional() {
 
 export async function loadSnapshot(env = {}) {
   const t0 = Date.now();
-  const [polyMarkets, kalshiMarkets, limitless] = await Promise.all([
-    fetchPolymarketMarkets(),
-    fetchKalshiMarkets(),
-    fetchLimitlessMarketsOptional()
-  ]);
+  const polyMap = new Map();
+  const kalshiMap = new Map();
+  const polyTasks = buildPolymarketTasks(polyMap);
+  const kalshiTasks = buildKalshiTasks(kalshiMap);
+  const tasks = [
+    ...polyTasks,
+    ...kalshiTasks,
+    () => fetchLimitlessMarketsOptional()
+  ];
+
+  // Bound upstream fan-out (17 fetches) to 5 concurrent requests so cron
+  // never spikes Worker memory/connections into exceededResources.
+  const results = await mapWithConcurrency(tasks, 5);
+
+  const polyResults = results.slice(0, polyTasks.length);
+  const kalshiResults = results.slice(polyTasks.length, polyTasks.length + kalshiTasks.length);
+  const limitlessResult = results[results.length - 1];
+  const limitless =
+    limitlessResult?.status === "fulfilled"
+      ? limitlessResult.value
+      : { ok: false, count: 0, markets: [], error: "Limitless fetch failed" };
+
+  const polyOkCount = polyResults.filter((r) => r.status === "fulfilled" && r.value).length;
+  if (polyOkCount === 0 && polyMap.size === 0) {
+    throw new Error("Polymarket Gamma API unavailable");
+  }
+  const polyMarkets = [...polyMap.values()];
+
+  const kalshiOkCount = kalshiResults.filter((r) => r.status === "fulfilled" && r.value).length;
+  if (kalshiOkCount === 0 && kalshiMap.size === 0) {
+    throw new Error("Kalshi Public Trade API unavailable");
+  }
+  const kalshiMarkets = [...kalshiMap.values()];
 
   const now = nowSec();
   const opportunities = matchMarkets(polyMarkets, kalshiMarkets, now);
@@ -1772,6 +2022,9 @@ async function getSnapshot(env = {}) {
       return data;
     } catch (error) {
       snapshotCache.promise = null;
+      if (snapshotCache.data && Date.now() - snapshotCache.at < 600_000) {
+        return snapshotCache.data;
+      }
       throw error;
     }
   })();
@@ -1786,8 +2039,18 @@ function paymentFail(status, code, message, details) {
   return { ok: false, status, code, message, details };
 }
 
-export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
-  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+export async function verifyBasePayment(
+  txHash,
+  {
+    exactAmountMicros = null,
+    minTimestamp = null,
+    maxTimestamp = null,
+    payerAddress = null,
+    now = nowSec(),
+    fetchImpl = globalThis.fetch
+  } = {}
+) {
+  if (!BASE_TX_RE.test(txHash)) {
     return paymentFail(
       400,
       "invalid_tx_hash",
@@ -1797,7 +2060,7 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
 
   let receipt;
   try {
-    receipt = await rpcFirst(BASE_RPCS, "eth_getTransactionReceipt", [txHash]);
+    receipt = await rpcFirst(BASE_RPCS, "eth_getTransactionReceipt", [txHash], fetchImpl);
   } catch {
     return paymentFail(
       502,
@@ -1812,18 +2075,39 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
     return paymentFail(422, "tx_failed", "This transaction reverted on-chain.");
   }
 
+  const expectedPayer =
+    typeof payerAddress === "string" && payerAddress.trim()
+      ? payerAddress.trim().toLowerCase()
+      : null;
+
   let total = 0n;
+  let payerTotal = 0n;
+  const senders = new Set();
   for (const log of Array.isArray(receipt.logs) ? receipt.logs : []) {
     if (String(log.address || "").toLowerCase() !== USDC_BASE.toLowerCase()) continue;
     const topics = Array.isArray(log.topics) ? log.topics : [];
     if (String(topics[0] || "").toLowerCase() !== TRANSFER_TOPIC) continue;
     if (topics.length < 3) continue;
-    const to = `0x${String(topics[2]).slice(-40).toLowerCase()}`;
+    const fromTopic = String(topics[1] || "");
+    const toTopic = String(topics[2] || "");
+    if (!/^0x[0-9a-fA-F]{40,64}$/.test(fromTopic) || !/^0x[0-9a-fA-F]{40,64}$/.test(toTopic)) {
+      continue;
+    }
+    const from = `0x${fromTopic.slice(-40).toLowerCase()}`;
+    const to = `0x${toTopic.slice(-40).toLowerCase()}`;
     if (to !== PAY_BASE.toLowerCase()) continue;
+    let value;
     try {
-      total += BigInt(log.data || "0x0");
+      value = BigInt(log.data || "0x0");
     } catch {
       /* malformed log ignored */
+      continue;
+    }
+    if (value <= 0n) continue;
+    total += value;
+    senders.add(from);
+    if (expectedPayer && from === expectedPayer) {
+      payerTotal += value;
     }
   }
 
@@ -1834,26 +2118,80 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
       "No USDC Transfer to the CrossArb Base payTo address was found in this transaction."
     );
   }
-  if (total < MIN_PASS_RAW) {
+  if (expectedPayer && payerTotal === 0n) {
     return paymentFail(
-      402,
-      "insufficient_amount",
-      `Received ${formatUsdcRaw(total)} USDC; the minimum pass is 7 USDC.`,
-      { amountUsdc: Number(total) / 10 ** USDC_DECIMALS, requiredUsdc: 7 }
+      422,
+      "payer_mismatch",
+      "USDC transfer sender does not match the bound checkout payerAddress.",
+      { expectedPayer, observedSenders: [...senders] }
     );
   }
 
+  const matchedTotal = expectedPayer ? payerTotal : total;
+  if (exactAmountMicros !== null && exactAmountMicros !== undefined) {
+    const expectedRaw = BigInt(exactAmountMicros);
+    if (matchedTotal !== expectedRaw) {
+      return paymentFail(
+        422,
+        "exact_amount_mismatch",
+        `Received ${formatExactUsdc(matchedTotal)} USDC; checkout requires exact ${formatExactUsdc(expectedRaw)} USDC.`,
+        {
+          amountMicros: matchedTotal.toString(),
+          expectedAmountMicros: expectedRaw.toString(),
+          amountUsdc: formatExactUsdc(matchedTotal),
+          expectedAmountUsdc: formatExactUsdc(expectedRaw)
+        }
+      );
+    }
+  } else if (matchedTotal < MIN_PASS_RAW) {
+    return paymentFail(
+      402,
+      "insufficient_amount",
+      `Received ${formatUsdcRaw(matchedTotal)} USDC; the minimum pass is 7 USDC.`,
+      { amountUsdc: Number(matchedTotal) / 10 ** USDC_DECIMALS, requiredUsdc: 7 }
+    );
+  }
+
+  const requireTimestamp =
+    (minTimestamp !== null && minTimestamp !== undefined) ||
+    (maxTimestamp !== null && maxTimestamp !== undefined);
   let timestamp = 0;
+  let blockLookupFailed = false;
   try {
-    const block = await rpcFirst(BASE_RPCS, "eth_getBlockByNumber", [
-      receipt.blockNumber,
-      false
-    ]);
+    const block = await rpcFirst(
+      BASE_RPCS,
+      "eth_getBlockByNumber",
+      [receipt.blockNumber, false],
+      fetchImpl
+    );
     if (block?.timestamp) timestamp = Number(BigInt(block.timestamp));
   } catch {
-    /* optional */
+    blockLookupFailed = true;
+  }
+  if (requireTimestamp && (blockLookupFailed || !Number.isFinite(timestamp) || timestamp <= 0)) {
+    return paymentFail(
+      502,
+      "block_timestamp_unavailable",
+      "Base block timestamp could not be verified. Try again in a moment."
+    );
   }
   if (timestamp) {
+    if (minTimestamp !== null && minTimestamp !== undefined && timestamp < minTimestamp) {
+      return paymentFail(
+        422,
+        "tx_predates_checkout",
+        "This transaction occurred before the checkout intent was created.",
+        { timestamp, minTimestamp }
+      );
+    }
+    if (maxTimestamp !== null && maxTimestamp !== undefined && timestamp > maxTimestamp) {
+      return paymentFail(
+        422,
+        "tx_after_checkout_expiry",
+        "This transaction occurred after the checkout intent expired.",
+        { timestamp, maxTimestamp }
+      );
+    }
     const age = now - timestamp;
     if (age > TX_MAX_AGE_SECONDS) {
       return paymentFail(
@@ -1871,15 +2209,27 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
     ok: true,
     chain: "base",
     txHash: txHash.toLowerCase(),
-    amountUsdc: Number(total) / 10 ** USDC_DECIMALS,
-    amountRaw: total.toString(),
+    amountUsdc: Number(matchedTotal) / 10 ** USDC_DECIMALS,
+    amountRaw: matchedTotal.toString(),
+    amountMicros: matchedTotal.toString(),
+    payer: expectedPayer || [...senders][0] || null,
     blockNumber: receipt.blockNumber,
     timestamp: timestamp || null
   };
 }
 
-export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
-  if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature)) {
+export async function verifySolanaPayment(
+  signature,
+  {
+    exactAmountMicros = null,
+    minTimestamp = null,
+    maxTimestamp = null,
+    payerAddress = null,
+    now = nowSec(),
+    fetchImpl = globalThis.fetch
+  } = {}
+) {
+  if (!SOLANA_TX_RE.test(signature)) {
     return paymentFail(
       400,
       "invalid_tx_hash",
@@ -1889,14 +2239,19 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
 
   let tx;
   try {
-    tx = await rpcFirst(SOL_RPCS, "getTransaction", [
-      signature,
-      {
-        encoding: "jsonParsed",
-        maxSupportedTransactionVersion: 0,
-        commitment: "confirmed"
-      }
-    ]);
+    tx = await rpcFirst(
+      SOL_RPCS,
+      "getTransaction",
+      [
+        signature,
+        {
+          encoding: "jsonParsed",
+          maxSupportedTransactionVersion: 0,
+          commitment: "confirmed"
+        }
+      ],
+      fetchImpl
+    );
   } catch {
     return paymentFail(
       502,
@@ -1913,10 +2268,10 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
 
   const pre = Array.isArray(tx.meta?.preTokenBalances) ? tx.meta.preTokenBalances : [];
   const post = Array.isArray(tx.meta?.postTokenBalances) ? tx.meta.postTokenBalances : [];
-  const balanceForPayTo = (balances) =>
+  const balanceForOwner = (balances, owner) =>
     balances.reduce((sum, balance) => {
       if (String(balance.mint || "") !== USDC_SOL) return sum;
-      if (String(balance.owner || "") !== PAY_SOL) return sum;
+      if (String(balance.owner || "") !== owner) return sum;
       try {
         return sum + BigInt(balance.uiTokenAmount?.amount || "0");
       } catch {
@@ -1924,7 +2279,7 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
       }
     }, 0n);
 
-  const delta = balanceForPayTo(post) - balanceForPayTo(pre);
+  const delta = balanceForOwner(post, PAY_SOL) - balanceForOwner(pre, PAY_SOL);
   if (delta <= 0n) {
     return paymentFail(
       422,
@@ -1932,7 +2287,59 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
       "No positive USDC balance delta to the CrossArb Solana payTo address was found."
     );
   }
-  if (delta < MIN_PASS_RAW) {
+
+  const expectedPayer =
+    typeof payerAddress === "string" && payerAddress.trim() ? payerAddress.trim() : null;
+  const accountKeys = Array.isArray(tx.transaction?.message?.accountKeys)
+    ? tx.transaction.message.accountKeys
+    : [];
+  const firstKey = accountKeys[0];
+  const feePayer =
+    typeof firstKey === "string"
+      ? firstKey
+      : firstKey && typeof firstKey.pubkey === "string"
+        ? firstKey.pubkey
+        : "";
+
+  if (expectedPayer) {
+    const usdcOwners = new Set();
+    for (const balance of [...pre, ...post]) {
+      if (String(balance.mint || "") === USDC_SOL && balance.owner) {
+        usdcOwners.add(String(balance.owner));
+      }
+    }
+    const negativeOwners = new Set();
+    for (const owner of usdcOwners) {
+      if (balanceForOwner(post, owner) - balanceForOwner(pre, owner) < 0n) {
+        negativeOwners.add(owner);
+      }
+    }
+    if (!negativeOwners.has(expectedPayer) && feePayer !== expectedPayer) {
+      return paymentFail(
+        422,
+        "payer_mismatch",
+        "Solana transaction payer does not match the bound checkout payerAddress.",
+        { expectedPayer }
+      );
+    }
+  }
+
+  if (exactAmountMicros !== null && exactAmountMicros !== undefined) {
+    const expectedRaw = BigInt(exactAmountMicros);
+    if (delta !== expectedRaw) {
+      return paymentFail(
+        422,
+        "exact_amount_mismatch",
+        `Received ${formatExactUsdc(delta)} USDC; checkout requires exact ${formatExactUsdc(expectedRaw)} USDC.`,
+        {
+          amountMicros: delta.toString(),
+          expectedAmountMicros: expectedRaw.toString(),
+          amountUsdc: formatExactUsdc(delta),
+          expectedAmountUsdc: formatExactUsdc(expectedRaw)
+        }
+      );
+    }
+  } else if (delta < MIN_PASS_RAW) {
     return paymentFail(
       402,
       "insufficient_amount",
@@ -1941,8 +2348,37 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
     );
   }
 
-  const timestamp = Number(tx.blockTime || 0);
+  const requireTimestamp =
+    (minTimestamp !== null && minTimestamp !== undefined) ||
+    (maxTimestamp !== null && maxTimestamp !== undefined);
+  const timestamp =
+    typeof tx.blockTime === "number" && Number.isFinite(tx.blockTime) && tx.blockTime > 0
+      ? Math.floor(tx.blockTime)
+      : 0;
+  if (requireTimestamp && timestamp <= 0) {
+    return paymentFail(
+      422,
+      "block_timestamp_unavailable",
+      "Solana transaction is missing blockTime and cannot be verified against the checkout window."
+    );
+  }
   if (timestamp) {
+    if (minTimestamp !== null && minTimestamp !== undefined && timestamp < minTimestamp) {
+      return paymentFail(
+        422,
+        "tx_predates_checkout",
+        "This transaction occurred before the checkout intent was created.",
+        { timestamp, minTimestamp }
+      );
+    }
+    if (maxTimestamp !== null && maxTimestamp !== undefined && timestamp > maxTimestamp) {
+      return paymentFail(
+        422,
+        "tx_after_checkout_expiry",
+        "This transaction occurred after the checkout intent expired.",
+        { timestamp, maxTimestamp }
+      );
+    }
     const age = now - timestamp;
     if (age > TX_MAX_AGE_SECONDS) {
       return paymentFail(
@@ -1962,13 +2398,121 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
     txHash: signature,
     amountUsdc: Number(delta) / 10 ** USDC_DECIMALS,
     amountRaw: delta.toString(),
+    amountMicros: delta.toString(),
+    payer: expectedPayer || feePayer || null,
     slot: tx.slot || null,
     timestamp: timestamp || null
   };
 }
 
+async function handleCheckout(request, env) {
+  const checkoutSecret = getCheckoutSecret(env);
+  if (!checkoutSecret) {
+    return errorResponse(
+      503,
+      "signing_secret_missing",
+      "Checkout is not configured. Set PRO_HMAC_SECRET or SIGNING_SECRET."
+    );
+  }
+
+  let body;
+  try {
+    body = await readJson(request);
+  } catch (error) {
+    return errorResponse(error.status || 400, error.code || "invalid_json", error.message);
+  }
+
+  const chain = String(body.chain || "").trim().toLowerCase();
+  if (!["base", "solana"].includes(chain)) {
+    return errorResponse(400, "invalid_chain", "chain must be 'base' or 'solana'.");
+  }
+
+  const rawPlan =
+    body.plan === undefined || body.plan === null || body.plan === ""
+      ? "pro30"
+      : String(body.plan).trim();
+  const planObj = PLANS.find((p) => p.id === rawPlan);
+  if (!planObj) {
+    return errorResponse(
+      400,
+      "invalid_plan",
+      `plan must be one of: ${PLANS.map((p) => p.id).join(", ")}.`
+    );
+  }
+
+  let cleanPayer = null;
+  if (
+    body.payerAddress !== undefined &&
+    body.payerAddress !== null &&
+    String(body.payerAddress).trim() !== ""
+  ) {
+    const rawPayer = String(body.payerAddress).trim();
+    if (chain === "base") {
+      if (!BASE_ADDRESS_RE.test(rawPayer)) {
+        return errorResponse(
+          400,
+          "invalid_payer_address",
+          "Base payerAddress must be 0x followed by 40 hex characters."
+        );
+      }
+      cleanPayer = rawPayer.toLowerCase();
+    } else {
+      if (!SOLANA_ADDRESS_RE.test(rawPayer)) {
+        return errorResponse(
+          400,
+          "invalid_payer_address",
+          "Solana payerAddress must be a valid base58 public key (32–44 characters)."
+        );
+      }
+      cleanPayer = rawPayer;
+    }
+  }
+
+  const now = nowSec();
+  const expiresAtUnix = now + CHECKOUT_TTL_SECONDS;
+  const intentId = `pi_${randomHex(8)}`;
+  const exactAmountMicros = Number(planObj.raw) + randomMicroSuffix();
+  const exactAmountUsdc = formatExactUsdc(exactAmountMicros);
+  const payload = {
+    v: 1,
+    id: intentId,
+    chain,
+    plan: planObj.id,
+    exactAmountMicros,
+    payerAddress: cleanPayer,
+    iat: now,
+    exp: expiresAtUnix,
+    n: randomHex(8)
+  };
+  const checkoutToken = await signCheckoutToken(payload, checkoutSecret);
+
+  return jsonResponse(
+    {
+      ok: true,
+      checkoutToken,
+      intentId,
+      chain,
+      plan: planObj.id,
+      planName: planObj.name,
+      days: planObj.days,
+      receiver: chain === "base" ? PAY_BASE : PAY_SOL,
+      usdcContract: chain === "base" ? USDC_BASE : USDC_SOL,
+      exactAmountMicros,
+      exactAmountUsdc,
+      payerAddress: cleanPayer,
+      createdAt: new Date(now * 1000).toISOString(),
+      expiresAt: new Date(expiresAtUnix * 1000).toISOString(),
+      expiresAtUnix
+    },
+    201,
+    { "cache-control": "no-store" }
+  );
+}
+
 async function handleActivate(request, env) {
-  if (!env.SIGNING_SECRET) {
+  const checkoutSecret = getCheckoutSecret(env);
+  const signingSecret = getSigningSecret(env);
+  if (!checkoutSecret || !signingSecret) {
     return errorResponse(
       503,
       "signing_secret_missing",
@@ -1983,21 +2527,91 @@ async function handleActivate(request, env) {
     return errorResponse(error.status || 400, error.code || "invalid_json", error.message);
   }
 
-  const chain = String(body.chain || "").toLowerCase();
-  const txHash = String(body.txHash || body.tx || "").trim();
-  if (!["base", "solana"].includes(chain)) {
-    return errorResponse(400, "invalid_chain", "chain must be 'base' or 'solana'.");
+  const checkoutToken = typeof body.checkoutToken === "string" ? body.checkoutToken.trim() : "";
+  if (!checkoutToken) {
+    return errorResponse(
+      400,
+      "checkout_intent_required",
+      "checkoutToken is required. Call POST /api/checkout first to generate a unique exact USDC amount."
+    );
   }
+
+  const now = nowSec();
+  const verifiedCheckout = await verifyCheckoutToken(checkoutToken, checkoutSecret, now);
+  if (!verifiedCheckout.ok) {
+    return errorResponse(
+      verifiedCheckout.status,
+      verifiedCheckout.code,
+      verifiedCheckout.message
+    );
+  }
+
+  const intent = verifiedCheckout.payload;
+  const planObj = verifiedCheckout.plan;
+  const chain = intent.chain;
+  if (body.chain !== undefined && body.chain !== null && String(body.chain).trim() !== "") {
+    const providedChain = String(body.chain).trim().toLowerCase();
+    if (providedChain !== chain) {
+      return errorResponse(
+        400,
+        "chain_mismatch",
+        `Provided chain '${providedChain}' does not match checkout token chain '${chain}'.`
+      );
+    }
+  }
+
+  const txHash = String(body.txHash || body.tx || "").trim();
   if (!txHash) {
     return errorResponse(400, "missing_tx_hash", "Provide the USDC transfer txHash.");
   }
+  if (chain === "base" && !BASE_TX_RE.test(txHash)) {
+    return errorResponse(
+      400,
+      "invalid_tx_hash",
+      "Base transaction hash must be 0x followed by 64 hex characters."
+    );
+  }
+  if (chain === "solana" && !SOLANA_TX_RE.test(txHash)) {
+    return errorResponse(
+      400,
+      "invalid_tx_hash",
+      "Solana signature must be base58 and 64–88 characters long."
+    );
+  }
+
+  const hasKv = isKvBound(env);
+  const replayKey = `tx:${chain}:${txHash.toLowerCase()}`;
+  try {
+    const seenRaw = await kvGet(env, replayKey);
+    if (seenRaw) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This transaction has already been used to activate a CrossArb key."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_check_unavailable",
+      "Could not verify transaction replay state. Try again in a moment."
+    );
+  }
+
+  const verifyOpts = {
+    exactAmountMicros: intent.exactAmountMicros,
+    minTimestamp: intent.iat - 15,
+    maxTimestamp: intent.exp + 300,
+    payerAddress: intent.payerAddress || null,
+    now
+  };
 
   let proof;
   try {
     proof =
       chain === "base"
-        ? await verifyBasePayment(txHash)
-        : await verifySolanaPayment(txHash);
+        ? await verifyBasePayment(txHash, verifyOpts)
+        : await verifySolanaPayment(txHash, verifyOpts);
   } catch {
     return errorResponse(
       502,
@@ -2009,69 +2623,10 @@ async function handleActivate(request, env) {
     return errorResponse(proof.status, proof.code, proof.message, proof.details);
   }
 
-  const hasKv = isKvBound(env);
-  const replayKey = `tx:${chain}:${txHash.toLowerCase()}`;
-  if (hasKv) {
-    try {
-      const seenRaw = await env.CROSSARB_KV.get(replayKey);
-      if (seenRaw) {
-        let seen = null;
-        try {
-          seen = JSON.parse(seenRaw);
-        } catch {
-          seen = null;
-        }
-        if (seen && typeof seen.apiKey === "string" && Number.isFinite(seen.exp)) {
-          if (seen.exp <= nowSec()) {
-            return errorResponse(
-              409,
-              "tx_already_used",
-              "This transaction's CrossArb pass has already expired and cannot be reused."
-            );
-          }
-          return jsonResponse(
-            {
-              ok: true,
-              tier: seen.tier,
-              plan: seen.plan,
-              amountUsdc: seen.amountUsdc,
-              chain: seen.chain || chain,
-              txHash: seen.txHash || proof.txHash,
-              apiKey: seen.apiKey,
-              expiresAt: seen.expiresAt || new Date(seen.exp * 1000).toISOString(),
-              expiresInDays: seen.expiresInDays,
-              usage: {
-                authorization: `Bearer ${seen.apiKey}`,
-                endpoints: [
-                  "GET /api/pro/spreads",
-                  "GET /api/pro/alerts",
-                  "POST /api/pro/alerts",
-                  "POST /mcp"
-                ]
-              },
-              replayProtection: true,
-              replayed: true,
-              note: "Returned existing key for this transaction (idempotent replay protection)."
-            },
-            200,
-            { "cache-control": "no-store" }
-          );
-        }
-        return errorResponse(
-          409,
-          "tx_already_used",
-          "This transaction has already been used to activate a CrossArb key."
-        );
-      }
-    } catch {
-      /* KV read failed; continue */
-    }
-  }
-
-  const tier = BigInt(proof.amountRaw) >= PRO_RAW ? "pro" : "pass";
-  const days = tier === "pro" ? PRO_DAYS : PASS_DAYS;
-  const plan = tier === "pro" ? "$19 / 30 days" : "$7 / 7 days";
-  const issuedAt = nowSec();
+  const tier = planObj.id === "pro30" ? "pro" : "pass";
+  const days = planObj.days;
+  const plan = `$${planObj.priceUsd} / ${days} days`;
+  const issuedAt = now;
   const expires = issuedAt + days * 86400;
   const expiresAt = new Date(expires * 1000).toISOString();
   const amountUsdc = Number(proof.amountUsdc.toFixed(6));
@@ -2082,31 +2637,34 @@ async function handleActivate(request, env) {
     iat: issuedAt,
     chain,
     tx: txHash.toLowerCase(),
-    amt: amountUsdc
+    amt: amountUsdc,
+    intent: intent.id
   };
-  const apiKey = await signKey(payload, env.SIGNING_SECRET);
+  const apiKey = await signKey(payload, signingSecret);
 
-  if (hasKv) {
-    try {
-      await env.CROSSARB_KV.put(
-        replayKey,
-        JSON.stringify({
-          at: issuedAt,
-          exp: expires,
-          expiresAt,
-          expiresInDays: days,
-          tier,
-          plan,
-          amountUsdc,
-          chain,
-          txHash: proof.txHash,
-          apiKey
-        }),
-        { expirationTtl: TX_MAX_AGE_SECONDS }
-      );
-    } catch {
-      /* optional */
-    }
+  try {
+    await kvPut(
+      env,
+      replayKey,
+      JSON.stringify({
+        at: issuedAt,
+        exp: expires,
+        expiresAt,
+        expiresInDays: days,
+        tier,
+        plan,
+        planId: planObj.id,
+        intentId: intent.id,
+        amountUsdc,
+        exactAmountMicros: intent.exactAmountMicros,
+        chain,
+        txHash: proof.txHash,
+        payerAddress: intent.payerAddress || null
+      }),
+      { expirationTtl: TX_MAX_AGE_SECONDS }
+    );
+  } catch {
+    /* optional */
   }
 
   return jsonResponse(
@@ -2114,7 +2672,11 @@ async function handleActivate(request, env) {
       ok: true,
       tier,
       plan,
+      planId: planObj.id,
+      intentId: intent.id,
       amountUsdc,
+      exactAmountMicros: intent.exactAmountMicros,
+      exactAmountUsdc: formatExactUsdc(intent.exactAmountMicros),
       chain,
       txHash: proof.txHash,
       apiKey,
@@ -2503,7 +3065,16 @@ async function handleGetProAlerts(request, env) {
   if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
 
   const subId = await deriveSubId(auth.key);
-  const raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  let raw;
+  try {
+    raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  } catch {
+    return errorResponse(
+      503,
+      "kv_unavailable",
+      "Alert storage is temporarily unavailable. Try again in a moment."
+    );
+  }
   let alert = null;
   if (raw) {
     try {
@@ -2549,7 +3120,15 @@ async function handleSaveProAlerts(request, env) {
     exp: auth.payload.exp,
     updatedAt: now
   };
-  await kvPut(env, `${ALERT_SUB_PREFIX}${subId}`, record, { expirationTtl: ttl });
+  try {
+    await kvPut(env, `${ALERT_SUB_PREFIX}${subId}`, record, { expirationTtl: ttl });
+  } catch {
+    return errorResponse(
+      503,
+      "kv_unavailable",
+      "Alert storage is temporarily unavailable. Try again in a moment."
+    );
+  }
 
   return jsonResponse({
     ok: true,
@@ -2567,7 +3146,15 @@ async function handleDeleteProAlerts(request, env) {
   if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
 
   const subId = await deriveSubId(auth.key);
-  await kvDelete(env, `${ALERT_SUB_PREFIX}${subId}`);
+  try {
+    await kvDelete(env, `${ALERT_SUB_PREFIX}${subId}`);
+  } catch {
+    return errorResponse(
+      503,
+      "kv_unavailable",
+      "Alert storage is temporarily unavailable. Try again in a moment."
+    );
+  }
   return jsonResponse({
     ok: true,
     subId,
@@ -2581,7 +3168,16 @@ async function handleTestProAlerts(request, env) {
   if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
 
   const subId = await deriveSubId(auth.key);
-  const raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  let raw;
+  try {
+    raw = await kvGet(env, `${ALERT_SUB_PREFIX}${subId}`);
+  } catch {
+    return errorResponse(
+      503,
+      "kv_unavailable",
+      "Alert storage is temporarily unavailable. Try again in a moment."
+    );
+  }
   if (!raw) {
     return errorResponse(
       404,
@@ -2673,10 +3269,26 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
   const opps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities : [];
   summary.pairsScanned = opps.length;
 
-  const subKeys = await kvListKeys(env, ALERT_SUB_PREFIX);
+  const noteKvError = (label, error) => {
+    summary.ok = false;
+    summary.errors.push(`kv_${label}: ${String(error?.message || error).slice(0, 120)}`);
+  };
+
+  let subKeys = [];
+  try {
+    subKeys = await kvListKeys(env, ALERT_SUB_PREFIX);
+  } catch (error) {
+    noteKvError("list", error);
+  }
   const activeSubs = [];
   for (const key of subKeys) {
-    const raw = await kvGet(env, key);
+    let raw;
+    try {
+      raw = await kvGet(env, key);
+    } catch (error) {
+      noteKvError("get", error);
+      continue;
+    }
     if (!raw) continue;
     let sub;
     try {
@@ -2708,7 +3320,14 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
       if (!matchingSubs.length) continue;
 
       const seenKey = `${ALERT_SEEN_PREFIX}${opp.id}`;
-      if (await kvGet(env, seenKey)) {
+      let seen = false;
+      try {
+        seen = Boolean(await kvGet(env, seenKey));
+      } catch (error) {
+        noteKvError("get", error);
+        continue;
+      }
+      if (seen) {
         summary.duplicatesSkipped += 1;
         continue;
       }
@@ -2728,7 +3347,11 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
       }
 
       if (sentForOpp > 0) {
-        await kvPut(env, seenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+        try {
+          await kvPut(env, seenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+        } catch (error) {
+          noteKvError("put", error);
+        }
         processed += 1;
       }
     }
@@ -2736,7 +3359,13 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
 
   // Optional public Telegram channel funnel (max 1 post per 60m)
   if (env.PUBLIC_TG_CHANNEL_ID && env.CROSSARB_TG_BOT_TOKEN && opps.length > 0) {
-    const lastTsRaw = await kvGet(env, PUBLIC_CHANNEL_LAST_TS_KEY);
+    let lastTsRaw;
+    try {
+      lastTsRaw = await kvGet(env, PUBLIC_CHANNEL_LAST_TS_KEY);
+    } catch (error) {
+      noteKvError("get", error);
+      return summary;
+    }
     const lastTs = lastTsRaw ? Number(lastTsRaw) : 0;
     if (lastTs && now - lastTs < PUBLIC_CHANNEL_COOLDOWN_SECONDS) {
       summary.publicChannelRateLimited = true;
@@ -2744,7 +3373,14 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
       for (const opp of opps) {
         if (!opp.isPureArb && opp.midSpreadPct < 3.0) continue;
         const pubSeenKey = `${PUBLIC_SEEN_PREFIX}${opp.id}`;
-        if (await kvGet(env, pubSeenKey)) continue;
+        let pubSeen = false;
+        try {
+          pubSeen = Boolean(await kvGet(env, pubSeenKey));
+        } catch (error) {
+          noteKvError("get", error);
+          break;
+        }
+        if (pubSeen) continue;
         const html = formatTelegramHtml(opp, { isTest: false, publicChannel: true, baseUrl });
         const res = await sendTelegramMessage(
           env.CROSSARB_TG_BOT_TOKEN,
@@ -2753,8 +3389,12 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
         );
         if (res.delivered) {
           summary.publicChannelPosted = true;
-          await kvPut(env, PUBLIC_CHANNEL_LAST_TS_KEY, String(now), { expirationTtl: 24 * 3600 });
-          await kvPut(env, pubSeenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+          try {
+            await kvPut(env, PUBLIC_CHANNEL_LAST_TS_KEY, String(now), { expirationTtl: 24 * 3600 });
+            await kvPut(env, pubSeenKey, String(now), { expirationTtl: SEEN_TTL_SECONDS });
+          } catch (error) {
+            noteKvError("put", error);
+          }
         } else if (res.error) {
           summary.errors.push(`public_channel: ${res.error}`);
         }
@@ -2936,7 +3576,8 @@ async function handleSpreads(request, env, { pro = false } = {}) {
     body.upgrade = {
       message: "Free tier returns top 10 matched opportunities. Unlock up to 100 pairs, CSV export, and real-time Discord/TG push alerts with Base/Solana USDC.",
       plans: PLANS,
-      activate: "POST /api/activate with { chain, txHash }",
+      checkout: "POST /api/checkout with { chain, plan, payerAddress? }",
+      activate: "POST /api/activate with { checkoutToken, txHash }",
       proEndpoint: "GET /api/pro/spreads"
     };
   }
@@ -2944,6 +3585,605 @@ async function handleSpreads(request, env, { pro = false } = {}) {
   return jsonResponse(body, 200, {
     "cache-control": pro ? "no-store" : "public, max-age=15"
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* x402 v2+v1 Pay-Per-Call Micro-Payment Endpoint & Discovery         */
+/* ------------------------------------------------------------------ */
+
+function makeSafeFetch(fetchImpl) {
+  if (typeof fetchImpl === "function") {
+    return (...args) => fetchImpl(...args);
+  }
+  return (...args) => globalThis.fetch(...args);
+}
+
+function x402Base64EncodeUtf8(text) {
+  const bytes = new TextEncoder().encode(String(text));
+  let binary = "";
+  const chunk = 0x2000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function x402Base64DecodeUtf8(value) {
+  const binary = atob(String(value || "").trim());
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function x402Base64Json(obj) {
+  return x402Base64EncodeUtf8(JSON.stringify(obj));
+}
+
+function x402DecodeJsonBase64(raw) {
+  return JSON.parse(x402Base64DecodeUtf8(raw));
+}
+
+async function x402FetchJson(fetchImpl, url, init = {}, timeoutMs = 10000) {
+  const doFetch = makeSafeFetch(fetchImpl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  try {
+    const res = await doFetch(url, { ...init, signal: controller.signal });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { ok: res.ok, status: res.status, json, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractX402SolanaFeePayer(supported) {
+  const kinds = Array.isArray(supported?.kinds) ? supported.kinds : [];
+  const v2 = kinds.find(
+    (k) =>
+      k &&
+      k.x402Version === 2 &&
+      k.scheme === "exact" &&
+      k.network === X402_SOL_NETWORK_V2 &&
+      typeof k.extra?.feePayer === "string" &&
+      k.extra.feePayer.trim()
+  );
+  if (v2) return v2.extra.feePayer.trim();
+  const v1 = kinds.find(
+    (k) =>
+      k &&
+      k.x402Version === 1 &&
+      k.scheme === "exact" &&
+      k.network === X402_SOL_NETWORK_V1 &&
+      typeof k.extra?.feePayer === "string" &&
+      k.extra.feePayer.trim()
+  );
+  if (v1) return v1.extra.feePayer.trim();
+  return null;
+}
+
+export async function getX402FeePayer(fetchImpl, options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  if (!options.force && x402FeePayerCache.value && x402FeePayerCache.expiresAt > nowMs) {
+    return { feePayer: x402FeePayerCache.value, source: "cache" };
+  }
+  const facilitator = String(options.facilitatorUrl || X402_FACILITATOR_URL).replace(/\/+$/, "");
+  try {
+    const res = await x402FetchJson(
+      fetchImpl,
+      `${facilitator}/supported`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        }
+      },
+      5000
+    );
+    const feePayer = res.ok ? extractX402SolanaFeePayer(res.json) : null;
+    if (feePayer) {
+      x402FeePayerCache = { value: feePayer, expiresAt: nowMs + X402_FEE_PAYER_TTL_MS };
+      return { feePayer, source: "live" };
+    }
+  } catch {
+    // Fall through to cached or static fallback feePayer.
+  }
+  return {
+    feePayer: x402FeePayerCache.value || X402_FALLBACK_FEE_PAYER,
+    source: x402FeePayerCache.value ? "stale-cache" : "fallback"
+  };
+}
+
+function buildX402Accept(resourceUrl, feePayer, chain, version = 2) {
+  const description = X402_PRODUCT_DESCRIPTION;
+  const atomic = X402_PRICE_ATOMIC;
+  if (chain === "base") {
+    if (version === 1) {
+      return {
+        scheme: "exact",
+        network: X402_BASE_NETWORK_V1,
+        maxAmountRequired: atomic,
+        resource: resourceUrl,
+        description,
+        mimeType: "application/json",
+        payTo: PAY_BASE,
+        maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+        asset: USDC_BASE,
+        extra: { ...X402_BASE_ASSET_EXTRA }
+      };
+    }
+    return {
+      scheme: "exact",
+      network: X402_BASE_NETWORK_V2,
+      amount: atomic,
+      asset: USDC_BASE,
+      payTo: PAY_BASE,
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      extra: {
+        ...X402_BASE_ASSET_EXTRA,
+        mimeType: "application/json",
+        resource: resourceUrl,
+        description
+      }
+    };
+  }
+  if (version === 1) {
+    return {
+      scheme: "exact",
+      network: X402_SOL_NETWORK_V1,
+      maxAmountRequired: atomic,
+      resource: resourceUrl,
+      description,
+      mimeType: "application/json",
+      payTo: PAY_SOL,
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      asset: USDC_SOL,
+      extra: { feePayer }
+    };
+  }
+  return {
+    scheme: "exact",
+    network: X402_SOL_NETWORK_V2,
+    amount: atomic,
+    asset: USDC_SOL,
+    payTo: PAY_SOL,
+    maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+    extra: {
+      feePayer,
+      mimeType: "application/json",
+      resource: resourceUrl,
+      description
+    }
+  };
+}
+
+function buildX402ChallengePayload(resourceUrl, feePayer) {
+  const description = X402_PRODUCT_DESCRIPTION;
+  const baseAccept = buildX402Accept(resourceUrl, feePayer, "base", 2);
+  const solanaAccept = buildX402Accept(resourceUrl, feePayer, "solana", 2);
+  return {
+    x402Version: 2,
+    error: "Payment required",
+    resource: {
+      url: resourceUrl,
+      description,
+      mimeType: "application/json"
+    },
+    accepts: [baseAccept, solanaAccept],
+    extensions: {
+      bazaar: {
+        info: {
+          input: { type: "http", method: "GET", queryParams: { limit: "25", tab: "all" } },
+          output: { type: "json", example: { tier: "pro", count: 25, opportunities: [{ pair: "Polymarket vs Kalshi", netSpreadBps: 185, aprPct: 42.5 }] } }
+        },
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: {
+            input: { type: "object", properties: { type: { const: "http" }, method: { enum: ["GET"] } }, required: ["type", "method"] },
+            output: { type: "object", properties: { type: { const: "json" } }, required: ["type"] }
+          },
+          required: ["input"]
+        }
+      }
+    }
+  };
+}
+
+function normalizeX402PayloadNetwork(paymentPayload) {
+  const raw = paymentPayload?.network ?? paymentPayload?.accepted?.network ?? null;
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  const lower = s.toLowerCase();
+  if (lower === X402_BASE_NETWORK_V1 || lower === X402_BASE_NETWORK_V2) {
+    return "base";
+  }
+  if (lower === X402_SOL_NETWORK_V1 || s === X402_SOL_NETWORK_V2) {
+    return "solana";
+  }
+  return null;
+}
+
+function detectX402Version(headerName, paymentPayload) {
+  if (paymentPayload?.x402Version === 1) return 1;
+  if (paymentPayload?.x402Version === 2) return 2;
+  return headerName === "X-PAYMENT" ? 1 : 2;
+}
+
+function x402ReplayMemSeen(key) {
+  const entry = x402ReplayStore.get(key);
+  if (!entry) return false;
+  if (entry.exp <= Date.now()) {
+    x402ReplayStore.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function x402ReplayMemPut(key) {
+  const nowMs = Date.now();
+  if (x402ReplayStore.size > 512) {
+    for (const [k, v] of x402ReplayStore.entries()) {
+      if (v.exp <= nowMs) x402ReplayStore.delete(k);
+    }
+  }
+  x402ReplayStore.set(key, { exp: nowMs + X402_REPLAY_TTL_SECONDS * 1000 });
+}
+
+async function x402ReplaySeen(env, key) {
+  if (x402ReplayMemSeen(key)) return true;
+  try {
+    const stored = await kvGet(env, key);
+    return Boolean(stored);
+  } catch {
+    // Degrade to in-memory replay protection if KV is unavailable.
+    return false;
+  }
+}
+
+async function x402ReplayRecord(env, key) {
+  x402ReplayMemPut(key);
+  try {
+    await kvPut(
+      env,
+      key,
+      JSON.stringify({ at: nowSec(), exp: nowSec() + X402_REPLAY_TTL_SECONDS }),
+      { expirationTtl: X402_REPLAY_TTL_SECONDS }
+    );
+  } catch {
+    // In-memory replay protection still holds if KV is unavailable.
+  }
+}
+
+async function handleX402Discovery(request, env, options = {}) {
+  const reqUrl = new URL(request.url);
+  const publicBase = (env?.PUBLIC_BASE_URL || reqUrl.origin || BASE_URL).replace(/\/+$/, "");
+  const resourceUrl = `${publicBase}${X402_RESOURCE_PATH}`;
+  const fee = await getX402FeePayer(options.fetchImpl, options);
+  const baseAccept = buildX402Accept(resourceUrl, fee.feePayer, "base", 2);
+  const solanaAccept = buildX402Accept(resourceUrl, fee.feePayer, "solana", 2);
+
+  return jsonResponse(
+    {
+      version: 1,
+      x402Version: 2,
+      kind: "resource-server",
+      service: SERVICE,
+      name: "CrossArb",
+      serviceVersion: VERSION,
+      description:
+        "Pay-per-call x402 USDC micro-payment access to the full CrossArb Pro cross-venue arbitrage dataset ($0.01 per call) on Base Mainnet and Solana Mainnet.",
+      facilitator: X402_FACILITATOR_URL,
+      feePayer: fee.feePayer,
+      scheme: "exact",
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      networks: [
+        X402_BASE_NETWORK_V2,
+        X402_SOL_NETWORK_V2,
+        X402_BASE_NETWORK_V1,
+        X402_SOL_NETWORK_V1
+      ],
+      payToByChain: {
+        base: PAY_BASE,
+        solana: PAY_SOL
+      },
+      assetsByChain: {
+        base: USDC_BASE,
+        solana: USDC_SOL
+      },
+      headers: {
+        paymentSignature: "PAYMENT-SIGNATURE",
+        legacyPayment: "X-PAYMENT",
+        paymentRequired: "PAYMENT-REQUIRED",
+        paymentResponse: "PAYMENT-RESPONSE",
+        legacyPaymentResponse: "X-PAYMENT-RESPONSE"
+      },
+      resources: [resourceUrl],
+      endpoints: [
+        {
+          id: "x402-arbs",
+          name: "CrossArb Pro Cross-Venue Arbitrage Dataset",
+          method: "GET",
+          url: resourceUrl,
+          description: X402_PRODUCT_DESCRIPTION,
+          price: {
+            amountAtomic: X402_PRICE_ATOMIC,
+            amountUsd: X402_PRICE_USD.toFixed(2),
+            asset: "USDC",
+            decimals: USDC_DECIMALS
+          },
+          accepts: [baseAccept, solanaAccept]
+        }
+      ],
+      instructions:
+        "GET /api/x402/arbs without a PAYMENT-SIGNATURE header to receive HTTP 402 + base64 PAYMENT-REQUIRED challenge. Sign the Base (eip155:8453) or Solana (solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp) USDC payment ($0.01) and retry with PAYMENT-SIGNATURE to receive the full Pro arbitrage dataset and PAYMENT-RESPONSE receipt."
+    },
+    200,
+    {
+      "cache-control": "public, max-age=300"
+    }
+  );
+}
+
+async function handleX402Arbs(request, env) {
+  const reqUrl = new URL(request.url);
+  const publicBase = (env?.PUBLIC_BASE_URL || reqUrl.origin || BASE_URL).replace(/\/+$/, "");
+  const resourceUrl = `${publicBase}${X402_RESOURCE_PATH}`;
+  const facilitator = X402_FACILITATOR_URL;
+  const fee = await getX402FeePayer(globalThis.fetch, { facilitatorUrl: facilitator });
+
+  const sigHeader = request.headers.get("PAYMENT-SIGNATURE");
+  const legacyHeader = request.headers.get("X-PAYMENT");
+  const rawPayment = sigHeader || legacyHeader;
+
+  if (!rawPayment || request.method === "HEAD") {
+    const challenge = buildX402ChallengePayload(resourceUrl, fee.feePayer);
+    const res = jsonResponse(challenge, 402, {
+      "PAYMENT-REQUIRED": x402Base64Json(challenge),
+      "cache-control": "no-store"
+    });
+    return request.method === "HEAD" ? new Response(null, { status: 402, headers: res.headers }) : res;
+  }
+
+  let paymentPayload;
+  try {
+    paymentPayload = x402DecodeJsonBase64(rawPayment);
+  } catch {
+    return errorResponse(
+      402,
+      "invalid_payment_payload",
+      "Malformed payment header: expected base64-encoded JSON."
+    );
+  }
+  if (!paymentPayload || typeof paymentPayload !== "object" || Array.isArray(paymentPayload)) {
+    return errorResponse(
+      402,
+      "invalid_payment_payload",
+      "Malformed payment payload: expected a JSON object."
+    );
+  }
+
+  const chain = normalizeX402PayloadNetwork(paymentPayload);
+  if (!chain) {
+    return errorResponse(
+      402,
+      "unsupported_network",
+      `Unsupported payment network. Expected Base (${X402_BASE_NETWORK_V2}) or Solana (${X402_SOL_NETWORK_V2}).`
+    );
+  }
+
+  const version = detectX402Version(sigHeader ? "PAYMENT-SIGNATURE" : "X-PAYMENT", paymentPayload);
+  const paymentRequirements = buildX402Accept(resourceUrl, fee.feePayer, chain, version);
+
+  const sigKey = `x402:sig:${await sha256Hex(rawPayment)}`;
+  try {
+    if (await x402ReplaySeen(env, sigKey)) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This settled payment has already been redeemed."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_check_unavailable",
+      "Could not verify payment replay state. Try again in a moment."
+    );
+  }
+
+  let verify;
+  try {
+    verify = await x402FetchJson(
+      globalThis.fetch,
+      `${facilitator}/verify`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        },
+        body: JSON.stringify({
+          x402Version: version,
+          paymentPayload,
+          paymentRequirements
+        })
+      },
+      10000
+    );
+  } catch (err) {
+    return errorResponse(
+      402,
+      "payment_verification_failed",
+      `Facilitator verify failed: ${err?.message || "network error"}`
+    );
+  }
+
+  if (!verify.ok || !verify.json || verify.json.isValid !== true) {
+    const reason =
+      verify.json?.invalidReason ||
+      verify.json?.error ||
+      `Facilitator verify returned HTTP ${verify.status}`;
+    return errorResponse(
+      402,
+      "payment_verification_failed",
+      `Payment verification failed: ${reason}`,
+      { invalidReason: reason }
+    );
+  }
+
+  let settle;
+  try {
+    settle = await x402FetchJson(
+      globalThis.fetch,
+      `${facilitator}/settle`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        },
+        body: JSON.stringify({
+          x402Version: version,
+          paymentPayload,
+          paymentRequirements
+        })
+      },
+      12000
+    );
+  } catch (err) {
+    return errorResponse(
+      402,
+      "payment_settlement_failed",
+      `Facilitator settle failed: ${err?.message || "network error"}`
+    );
+  }
+
+  const rawTxHash = String(settle.json?.transaction || settle.json?.txHash || "").trim();
+  if (!settle.ok || !settle.json || settle.json.success !== true || !rawTxHash) {
+    const reason =
+      settle.json?.errorReason ||
+      settle.json?.error ||
+      (!rawTxHash
+        ? "missing_settlement_tx_hash"
+        : `Facilitator settle returned HTTP ${settle.status}`);
+    return errorResponse(
+      402,
+      "payment_settlement_failed",
+      `Payment settlement failed: ${reason}`,
+      { settlementFailure: reason }
+    );
+  }
+
+  const normalizedTxHash = chain === "base" ? rawTxHash.toLowerCase() : rawTxHash;
+  const txKey = `x402:tx:${chain}:${normalizedTxHash}`;
+  try {
+    if (await x402ReplaySeen(env, txKey)) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This settled transaction has already been redeemed."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_check_unavailable",
+      "Could not verify payment replay state. Try again in a moment."
+    );
+  }
+
+  await x402ReplayRecord(env, sigKey);
+  await x402ReplayRecord(env, txKey);
+
+  let snapshot;
+  try {
+    snapshot = await getSnapshot(env);
+  } catch (error) {
+    return errorResponse(
+      502,
+      "upstream_unavailable",
+      "Polymarket or Kalshi public data is temporarily unavailable. Try again in a moment.",
+      { detail: String(error?.message || error).slice(0, 180) }
+    );
+  }
+
+  const matched = filterOpportunities(snapshot.opportunities, reqUrl.searchParams);
+  const limit = intParam(reqUrl.searchParams.get("limit"), 100, 1, 100);
+  const selected = matched.slice(0, limit);
+
+  const receiptNetwork =
+    chain === "base"
+      ? (version === 1 ? X402_BASE_NETWORK_V1 : X402_BASE_NETWORK_V2)
+      : (version === 1 ? X402_SOL_NETWORK_V1 : X402_SOL_NETWORK_V2);
+  const settledAt = new Date().toISOString();
+  const receipt = {
+    success: true,
+    x402Version: version,
+    network: receiptNetwork,
+    transaction: normalizedTxHash,
+    payer: settle.json.payer || paymentPayload?.payload?.payer || null,
+    amount: X402_PRICE_ATOMIC,
+    asset: chain === "base" ? USDC_BASE : USDC_SOL,
+    payTo: chain === "base" ? PAY_BASE : PAY_SOL,
+    settledAt
+  };
+  const receiptHeader = x402Base64Json(receipt);
+  const responseHeaders = {
+    "PAYMENT-RESPONSE": receiptHeader,
+    "cache-control": "no-store"
+  };
+  if (version === 1 || legacyHeader) {
+    responseHeaders["X-PAYMENT-RESPONSE"] = receiptHeader;
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      service: SERVICE,
+      version: VERSION,
+      tier: "pro",
+      paymentMethod: "x402",
+      fetchedAt: snapshot.fetchedAt,
+      elapsedMs: snapshot.elapsedMs,
+      stats: {
+        ...snapshot.stats,
+        matched: matched.length,
+        returned: selected.length,
+        available: snapshot.opportunities.length
+      },
+      sources: snapshot.sources,
+      count: selected.length,
+      opportunities: selected,
+      payment: {
+        method: "x402",
+        x402Version: version,
+        chain,
+        network: receiptNetwork,
+        txHash: normalizedTxHash,
+        payer: receipt.payer,
+        amountAtomic: X402_PRICE_ATOMIC,
+        amountUsdc: X402_PRICE_USD,
+        asset: receipt.asset,
+        payTo: receipt.payTo,
+        settledAt
+      },
+      disclaimer:
+        "Public read-only cross-venue prediction market analytics. Verify UMA vs Kalshi resolution rules before trading. Not financial advice."
+    },
+    200,
+    responseHeaders
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2955,6 +4195,12 @@ const MCP_TOOLS = [
     name: "get_cross_venue_arbs",
     description:
       "Free top-10 live Polymarket vs Kalshi matched arbitrage opportunities and >=2% probability divergences with exact Kalshi taker fee & net edge math.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -2977,6 +4223,12 @@ const MCP_TOOLS = [
     name: "search_matched_markets",
     description:
       "Free keyword search across strictly matched Polymarket and Kalshi prediction markets (e.g., 'Fed', 'Rubio', 'recession', 'NBA', '49ers').",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       required: ["query"],
@@ -3000,6 +4252,12 @@ const MCP_TOOLS = [
     name: "get_pro_cross_venue_arbs",
     description:
       "Full CrossArb Pro feed: up to 100 matched Polymarket vs Kalshi opportunities with category, edge, mid-spread, confidence, and keyword filters. Requires an arb_... Pro key.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -3037,6 +4295,43 @@ function mcpToolResult(payload, isError = false) {
     structuredContent: payload,
     isError
   };
+}
+
+async function mcpHandleInBandX402(id, params, args, request, env, path, handler, queryKeys) {
+  const metaPayment = params?._meta && typeof params._meta === "object" ? params._meta["x402/payment"] : undefined;
+  const hdrSig = request.headers.get("PAYMENT-SIGNATURE");
+  const hdrLegacy = request.headers.get("X-PAYMENT");
+  if (metaPayment === undefined && !hdrSig && !hdrLegacy && args?.payWithX402 !== true) return null;
+  const u = new URL(request.url);
+  u.pathname = path;
+  u.search = "";
+  for (const k of queryKeys) {
+    if (args[k] !== undefined && args[k] !== null && args[k] !== "") u.searchParams.set(k, String(args[k]));
+  }
+  const synthHeaders = new Headers({ Accept: "application/json" });
+  if (metaPayment !== undefined && metaPayment !== null) {
+    if (typeof metaPayment === "string" && metaPayment.trim()) synthHeaders.set("PAYMENT-SIGNATURE", metaPayment.trim());
+    else if (typeof metaPayment === "object" && !Array.isArray(metaPayment)) synthHeaders.set("PAYMENT-SIGNATURE", x402Base64Json(metaPayment));
+    else synthHeaders.set("PAYMENT-SIGNATURE", "invalid");
+  } else if (hdrSig) {
+    synthHeaders.set("PAYMENT-SIGNATURE", hdrSig);
+  } else if (hdrLegacy) {
+    synthHeaders.set("X-PAYMENT", hdrLegacy);
+  }
+  const res = await handler(new Request(u.toString(), { method: "GET", headers: synthHeaders }), env);
+  let data = {};
+  try { data = await res.json(); } catch { data = { ok: false, error: "invalid_x402_response" }; }
+  if (res.status >= 200 && res.status < 300) {
+    const out = mcpToolResult(data, false);
+    const pr = res.headers.get("PAYMENT-RESPONSE") || res.headers.get("X-PAYMENT-RESPONSE");
+    if (pr) {
+      try { out._meta = { "x402/payment-response": x402DecodeJsonBase64(pr) }; } catch { out._meta = { "x402/payment-response": { raw: pr } }; }
+    }
+    return mcpOk(id, out);
+  }
+  const errOut = mcpToolResult(data, true);
+  if (res.status === 402) errOut._meta = { "x402/error": data };
+  return mcpOk(id, errOut);
 }
 
 async function mcpHandle(message, request, env) {
@@ -3117,16 +4412,22 @@ async function mcpHandle(message, request, env) {
     const headerKey = header.match(/^Bearer\s+(arb_[A-Za-z0-9_\-.]+)$/i)?.[1];
     const token = headerKey || String(args.apiKey || "");
     if (!token) {
+      const x402Out = await mcpHandleInBandX402(
+        id, params, args, request, env, X402_RESOURCE_PATH, handleX402Arbs,
+        ["type", "category", "minConfidence", "minGrossEdge", "minNetEdge", "minMidSpread", "query", "limit"]
+      );
+      if (x402Out) return x402Out;
       return mcpErr(
         id,
         -32001,
-        "A CrossArb Pro key is required. Send Authorization: Bearer arb_... or pass arguments.apiKey."
+        "A CrossArb Pro key is required (Authorization: Bearer arb_... or arguments.apiKey), OR pay $0.01 USDC per call natively in-band via params._meta['x402/payment'] (call with payWithX402: true for the x402 v2 challenge)."
       );
     }
-    if (!env.SIGNING_SECRET) {
+    const signingSecret = getSigningSecret(env);
+    if (!signingSecret) {
       return mcpErr(id, -32603, "Pro auth is not configured on this deployment.");
     }
-    const verified = await verifyKey(token, env.SIGNING_SECRET);
+    const verified = await verifyKey(token, signingSecret);
     if (!verified.ok) {
       return mcpErr(
         id,
@@ -3199,7 +4500,8 @@ const OPENAPI = {
     title: "CrossArb API",
     version: VERSION,
     description:
-      "Real-time Polymarket vs Kalshi (+ Limitless Base) cross-platform arbitrage & spread scanner with strict entity/date matching, exact Kalshi taker fee math, Discord/Telegram push alerts, and Base/Solana USDC Pro passes."
+      "Real-time Polymarket vs Kalshi (+ Limitless Base) cross-platform arbitrage & spread scanner with strict entity/date matching, exact Kalshi taker fee math, Discord/Telegram push alerts, and Base/Solana USDC Pro passes.",
+    contact: { name: "CrossArb", email: "tonicaeleana20071994@outlook.com", url: BASE_URL }
   },
   servers: [{ url: BASE_URL }],
   paths: {
@@ -3249,13 +4551,74 @@ const OPENAPI = {
     "/api/pro/alerts/test": {
       post: { summary: "Send live formatted test alert to Discord/Telegram", security: [{ bearerAuth: [] }], responses: { "200": { description: "Test delivered" } } }
     },
+    "/api/checkout": {
+      post: {
+        summary: "Create a stateless HMAC-signed checkout intent with an exact 6-decimal USDC amount ($7/7d or $19/30d)",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["chain"],
+                properties: {
+                  chain: { type: "string", enum: ["base", "solana"] },
+                  plan: { type: "string", enum: ["pass7", "pro30"], default: "pro30" },
+                  payerAddress: { type: "string" }
+                }
+              }
+            }
+          }
+        },
+        responses: {
+          "201": { description: "Signed checkoutToken and exact 6-decimal USDC amount" },
+          "400": { description: "Invalid chain, plan, or payerAddress" },
+          "503": { description: "Checkout secret not configured" }
+        }
+      }
+    },
     "/api/activate": {
       post: {
         summary: "Verify Base or Solana USDC payment ($7/7d or $19/30d) and mint an arb_... Pro key",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["checkoutToken", "txHash"],
+                properties: {
+                  checkoutToken: { type: "string" },
+                  chain: { type: "string", enum: ["base", "solana"] },
+                  txHash: { type: "string" }
+                }
+              }
+            }
+          }
+        },
         responses: {
           "200": { description: "Signed Pro key" },
-          "402": { description: "Insufficient USDC amount" },
-          "422": { description: "Wrong recipient, failed, or stale tx" }
+          "400": { description: "Missing checkoutToken or malformed txHash" },
+          "403": { description: "Invalid or tampered checkoutToken" },
+          "409": { description: "Transaction already redeemed" },
+          "410": { description: "Checkout intent expired" },
+          "422": { description: "Wrong recipient, exact amount mismatch, payer mismatch, failed, or out-of-window tx" }
+        }
+      }
+    },
+    "/api/x402/arbs": {
+      get: {
+        summary: "x402 pay-per-call full Pro-tier Polymarket vs Kalshi (+ Limitless) arbitrage & divergence dataset ($0.01 USDC)",
+        description:
+          "Returns HTTP 402 + base64 PAYMENT-REQUIRED when called without PAYMENT-SIGNATURE (or legacy X-PAYMENT). Retry with a PayAI-verified and settled Base (eip155:8453) or Solana USDC payment to receive up to 100 matched cross-venue arbitrage pairs with exact Dutch-book cost, Kalshi taker fee math, and annualized APR plus a PAYMENT-RESPONSE receipt header.",
+        parameters: [
+          { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100 } },
+          { name: "tab", in: "query", schema: { type: "string", enum: ["all", "arb", "divergence"] } },
+          { name: "query", in: "query", schema: { type: "string" } }
+        ],
+        responses: {
+          "200": { description: "Full Pro cross-venue arbitrage dataset + PAYMENT-RESPONSE header" },
+          "402": { description: "x402 v2/v1 Payment Required challenge ($0.01 USDC on Base or Solana)" }
         }
       }
     },
@@ -3294,7 +4657,8 @@ const LLMS_TXT = [
   `- GET ${BASE_URL}/api/pro/spreads — Pro feed (up to 100 pairs, filters, CSV)`,
   `- GET/POST/DELETE ${BASE_URL}/api/pro/alerts — Pro Discord Webhook & Telegram push alerts (*/3 * * * * cron)`,
   `- POST ${BASE_URL}/api/pro/alerts/test — send formatted test alert`,
-  `- POST ${BASE_URL}/api/activate — verify Base/Solana USDC tx and issue arb_... Pro key`,
+  `- POST ${BASE_URL}/api/checkout — create a stateless HMAC-signed checkout intent with an exact 6-decimal USDC amount (0 KV writes)`,
+  `- POST ${BASE_URL}/api/activate — verify the exact bound Base/Solana USDC tx using checkoutToken + txHash and issue arb_... Pro key`,
   `- POST ${BASE_URL}/mcp — MCP JSON-RPC 2.0 server (get_cross_venue_arbs, search_matched_markets, get_pro_cross_venue_arbs)`,
   `- GET ${BASE_URL}/openapi.json — OpenAPI 3.1 schema`,
   `- GET ${BASE_URL}/server.json — MCP Registry descriptor`,
@@ -3306,6 +4670,12 @@ const LLMS_TXT = [
   "",
   `Base USDC (${USDC_BASE}) payTo: ${PAY_BASE}`,
   `Solana USDC (${USDC_SOL}) payTo: ${PAY_SOL}`,
+  "",
+  "Activate (2-step exact-amount checkout):",
+  "```bash",
+  `curl -sS -X POST ${BASE_URL}/api/checkout -H "content-type: application/json" -d '{"chain":"base","plan":"pro30"}'`,
+  `curl -sS -X POST ${BASE_URL}/api/activate -H "content-type: application/json" -d '{"checkoutToken":"...","txHash":"0x..."}'`,
+  "```",
   ""
 ].join("\n");
 
@@ -3347,7 +4717,7 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"
 /* Router                                                              */
 /* ------------------------------------------------------------------ */
 
-const PAGE_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>CrossArb — Polymarket vs Kalshi Cross-Venue Arbitrage &amp; Spread Scanner</title>\n  <meta name=\"description\" content=\"Real-time Polymarket vs Kalshi (+ Limitless Base) prediction-market arbitrage &amp; divergence scanner. Exact Kalshi fee math, Discord/Telegram push alerts, free MCP server, zero-KYC Base/Solana USDC Pro passes.\">\n  <meta name=\"theme-color\" content=\"#07090b\">\n  <meta property=\"og:title\" content=\"CrossArb — Polymarket vs Kalshi Arbitrage &amp; Spread Scanner\">\n  <meta property=\"og:description\" content=\"Strict entity/date/bucket matching across Polymarket &amp; Kalshi with exact Dutch-book cost, Kalshi taker fee math, and >=2% probability divergences.\">\n  <meta property=\"og:type\" content=\"website\">\n  <meta property=\"og:url\" content=\"https://arb.monis.dpdns.org/\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <style>\n    :root{\n      --bg:#07090b;\n      --panel:#0d1014;\n      --panel-2:#12161c;\n      --line:#21262e;\n      --line-soft:rgba(255,255,255,.075);\n      --text:#eef1f4;\n      --muted:#949ca8;\n      --muted-2:#666f7d;\n      --mint:#34f5a6;\n      --gold:#fbbf24;\n      --azure:#60a5fa;\n      --red:#fb7185;\n      --serif:\"Iowan Old Style\",\"Palatino Linotype\",\"Book Antiqua\",Palatino,Georgia,serif;\n      --mono:\"SFMono-Regular\",ui-monospace,Menlo,Consolas,monospace;\n      --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n    }\n    *{box-sizing:border-box}\n    [hidden]{display:none!important}\n    html{scroll-behavior:smooth;overflow-x:hidden}\n    body{\n      margin:0;\n      min-height:100vh;\n      overflow-x:hidden;\n      color:var(--text);\n      background:\n        radial-gradient(1050px 540px at 6% -10%,rgba(52,245,166,.10),transparent 60%),\n        radial-gradient(880px 480px at 94% -8%,rgba(251,191,36,.07),transparent 56%),\n        var(--bg);\n      font-family:var(--sans);\n      -webkit-font-smoothing:antialiased;\n      text-rendering:optimizeLegibility;\n    }\n    a{color:inherit}\n    button,input,select{font:inherit}\n    button{cursor:pointer}\n    ::selection{background:var(--mint);color:#07090b}\n    .wrap{max-width:1280px;margin:0 auto;padding:0 24px}\n\n    /* Topbar */\n    .topbar{\n      position:sticky;top:0;z-index:50;\n      border-bottom:1px solid var(--line-soft);\n      background:rgba(7,9,11,.84);\n      backdrop-filter:blur(16px);\n    }\n    .topbar-in{\n      max-width:1280px;margin:0 auto;padding:14px 24px;\n      display:flex;align-items:center;justify-content:space-between;gap:14px;\n    }\n    .brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-family:var(--mono);font-size:12px;letter-spacing:.2em;font-weight:700;white-space:nowrap}\n    .brand-mark{\n      width:30px;height:30px;border-radius:8px;background:var(--mint);color:#07090b;\n      display:grid;place-items:center;font-family:var(--serif);font-size:17px;font-weight:800;letter-spacing:0;\n      box-shadow:0 0 24px rgba(52,245,166,.22);\n    }\n    .nav{display:flex;align-items:center;gap:22px;font-family:var(--mono);font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}\n    .nav a{text-decoration:none;transition:color .16s}\n    .nav a:hover{color:var(--mint)}\n    .top-right{display:flex;align-items:center;gap:10px}\n    .live-pill{\n      display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;\n      border:1px solid rgba(52,245,166,.26);background:rgba(52,245,166,.07);\n      color:var(--mint);font-family:var(--mono);font-size:9px;letter-spacing:.14em;white-space:nowrap;\n    }\n    .dot{width:6px;height:6px;border-radius:50%;background:var(--mint);animation:pulse 2.2s infinite}\n    @keyframes pulse{\n      0%{box-shadow:0 0 0 0 rgba(52,245,166,.45)}\n      70%{box-shadow:0 0 0 7px rgba(52,245,166,0)}\n      100%{box-shadow:0 0 0 0 rgba(52,245,166,0)}\n    }\n    .pro-chip{\n      display:none;padding:6px 10px;border-radius:999px;background:var(--mint);color:#07090b;\n      font-family:var(--mono);font-size:9px;font-weight:800;letter-spacing:.12em;white-space:nowrap;\n    }\n    .pro-chip.on{display:inline-flex}\n\n    /* Buttons */\n    .btn{\n      display:inline-flex;align-items:center;justify-content:center;gap:7px;\n      min-height:40px;padding:0 16px;border-radius:9px;\n      text-decoration:none;font-family:var(--mono);font-size:11px;letter-spacing:.07em;\n      transition:transform .15s,border-color .15s,background .15s,color .15s;white-space:nowrap;\n    }\n    .btn:hover{transform:translateY(-1px)}\n    .btn.primary{background:var(--mint);border:1px solid var(--mint);color:#07090b;font-weight:800}\n    .btn.ghost{background:rgba(255,255,255,.025);border:1px solid var(--line);color:var(--text)}\n    .btn.ghost:hover{border-color:#3a4350}\n    .btn.danger{background:rgba(251,113,133,.10);border:1px solid rgba(251,113,133,.32);color:var(--red)}\n    .btn.sm{min-height:32px;padding:0 11px;font-size:10px}\n    .btn:disabled{opacity:.5;cursor:wait;transform:none}\n\n    /* Hero */\n    .hero{padding:64px 0 32px}\n    .eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);margin-bottom:18px}\n    h1{\n      font-family:var(--serif);font-weight:400;\n      font-size:clamp(38px,6.2vw,76px);\n      line-height:.98;letter-spacing:-.04em;margin:0;max-width:920px;\n    }\n    h1 em{font-style:italic;color:var(--mint)}\n    .lede{max-width:650px;margin:20px 0 0;color:#b4bcc8;font-size:15.5px;line-height:1.65}\n    .lede strong{color:var(--text);font-weight:600}\n    .hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}\n\n    /* Stats strip */\n    .stats-grid{\n      display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;\n      margin:26px 0 22px;\n    }\n    .stat-card{\n      background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 16px;\n    }\n    .stat-k{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}\n    .stat-v{font-family:var(--mono);font-size:24px;font-weight:700;margin-top:7px;font-variant-numeric:tabular-nums}\n    .stat-v.mint{color:var(--mint)}\n    .stat-v.gold{color:var(--gold)}\n    .stat-v.azure{color:var(--azure)}\n    .stat-sub{font-size:11.5px;color:var(--muted-2);margin-top:4px;font-family:var(--mono)}\n\n    /* Venue bar */\n    .venue-bar{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;\n      padding:11px 15px;border-radius:10px;border:1px solid var(--line-soft);background:rgba(13,16,20,.75);\n      font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:22px;\n    }\n    .venue-chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n    .vchip{\n      display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;\n      border:1px solid var(--line);background:var(--panel-2);color:var(--text);font-size:10px;\n    }\n    .vchip .vdot{width:6px;height:6px;border-radius:50%;background:var(--mint)}\n    .vchip.warn .vdot{background:var(--gold)}\n\n    /* Controls & Tabs */\n    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}\n    .controls{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;\n      padding:16px 18px;border-bottom:1px solid var(--line-soft);\n    }\n    .tabs{display:flex;flex-wrap:wrap;gap:6px}\n    .tab{\n      padding:8px 13px;border-radius:8px;border:1px solid var(--line);background:transparent;\n      color:var(--muted);font-family:var(--mono);font-size:11px;letter-spacing:.04em;transition:all .15s;\n    }\n    .tab:hover{color:var(--text);border-color:#3a4350}\n    .tab.active{background:rgba(52,245,166,.12);border-color:rgba(52,245,166,.45);color:var(--mint);font-weight:700}\n    .filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px}\n    .input,.select{\n      background:var(--panel-2);border:1px solid var(--line);border-radius:8px;color:var(--text);\n      padding:8px 11px;font-size:12px;min-height:36px;outline:none;\n    }\n    .input:focus,.select:focus{border-color:rgba(52,245,166,.55)}\n    .input.search{width:210px}\n\n    /* Table */\n    .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}\n    table{width:100%;border-collapse:collapse;min-width:980px;font-size:12.5px}\n    th{\n      text-align:left;padding:11px 14px;font-family:var(--mono);font-size:10px;letter-spacing:.11em;\n      text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);\n      background:rgba(18,22,28,.75);white-space:nowrap;\n    }\n    td{\n      padding:13px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle;\n      font-variant-numeric:tabular-nums;\n    }\n    tbody tr:hover{background:rgba(255,255,255,.02)}\n    .mkt-title{font-weight:600;color:var(--text);line-height:1.38;max-width:300px}\n    .mkt-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:5px;font-family:var(--mono);font-size:10px;color:var(--muted)}\n    .badge{\n      display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;\n      font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;\n    }\n    .badge.net{background:rgba(52,245,166,.16);color:var(--mint);border:1px solid rgba(52,245,166,.38)}\n    .badge.gross{background:rgba(251,191,36,.15);color:var(--gold);border:1px solid rgba(251,191,36,.38)}\n    .badge.div{background:rgba(96,165,250,.15);color:var(--azure);border:1px solid rgba(96,165,250,.38)}\n    .badge.track{background:rgba(148,156,168,.12);color:var(--muted);border:1px solid rgba(148,156,168,.25)}\n    .badge.cat{background:rgba(255,255,255,.04);color:#b9c2cf;border:1px solid var(--line)}\n    .dir-cell{font-family:var(--mono);font-size:11px;line-height:1.45;white-space:nowrap}\n    .mono{font-family:var(--mono)}\n    .num-pos{color:var(--mint);font-weight:700}\n    .num-warn{color:var(--gold);font-weight:700}\n    .num-neg{color:var(--muted)}\n    .num-div{color:var(--azure);font-weight:700}\n    .sub-num{display:block;font-size:10.5px;color:var(--muted);margin-top:3px}\n    .conf-pill{\n      display:inline-flex;align-items:center;padding:3px 8px;border-radius:6px;\n      background:rgba(52,245,166,.10);border:1px solid rgba(52,245,166,.26);\n      color:var(--mint);font-family:var(--mono);font-size:11px;font-weight:700;\n    }\n    .links-cell{display:flex;gap:6px;white-space:nowrap}\n    .vlink{\n      display:inline-flex;align-items:center;gap:4px;padding:5px 9px;border-radius:7px;\n      border:1px solid var(--line);background:var(--panel-2);text-decoration:none;\n      font-family:var(--mono);font-size:10.5px;color:var(--text);transition:border-color .15s,color .15s;\n    }\n    .vlink:hover{border-color:var(--mint);color:var(--mint)}\n    .empty-row{padding:36px 20px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:12px}\n\n    .risk-note{\n      padding:12px 18px;border-top:1px solid var(--line-soft);background:rgba(251,191,36,.04);\n      color:#c9bfa4;font-size:12px;line-height:1.5;display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:center;\n    }\n\n    /* Sections */\n    .section{margin-top:44px}\n    .sec-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:18px}\n    .sec-title{font-family:var(--serif);font-size:32px;font-weight:400;margin:0;letter-spacing:-.02em}\n    .sec-sub{color:var(--muted);font-size:13.5px;margin:6px 0 0}\n    .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}\n    .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}\n    .card h3{margin:0 0 8px;font-family:var(--serif);font-size:22px;font-weight:400}\n    .card p{margin:0 0 14px;color:var(--muted);font-size:13.5px;line-height:1.6}\n    pre{\n      margin:0;padding:13px 14px;border-radius:10px;background:#080a0d;border:1px solid var(--line);\n      font-family:var(--mono);font-size:11.5px;color:#d6dde8;overflow-x:auto;line-height:1.55;\n    }\n\n    /* Alerts Form */\n    .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}\n    .field{display:flex;flex-direction:column;gap:6px}\n    .field.full{grid-column:1 / -1}\n    .field label{font-family:var(--mono);font-size:10px;letter-spacing:.11em;text-transform:uppercase;color:var(--muted)}\n    .check-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);margin-top:4px}\n    .status-msg{margin-top:12px;font-family:var(--mono);font-size:11.5px;min-height:18px}\n    .status-msg.ok{color:var(--mint)}\n    .status-msg.err{color:var(--red)}\n\n    /* Pricing cards */\n    .plan-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}\n    .plan-card{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;\n      display:flex;flex-direction:column;justify-content:space-between;gap:14px;\n    }\n    .plan-card.featured{border-color:rgba(52,245,166,.45);background:linear-gradient(180deg,rgba(52,245,166,.06),var(--panel))}\n    .price{font-family:var(--mono);font-size:32px;font-weight:800;color:var(--text)}\n    .price span{font-size:13px;font-weight:400;color:var(--muted)}\n    .plan-list{margin:0;padding-left:18px;color:#c3cbd6;font-size:13px;line-height:1.7}\n\n    /* Modal */\n    .modal-bg{\n      position:fixed;inset:0;z-index:100;background:rgba(4,6,8,.78);backdrop-filter:blur(8px);\n      display:grid;place-items:center;padding:18px;\n    }\n    .modal{\n      width:100%;max-width:560px;max-height:92vh;overflow-y:auto;\n      background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;\n    }\n    .modal-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}\n    .modal-head h2{margin:0;font-family:var(--serif);font-size:26px;font-weight:400}\n    .chain-tabs{display:flex;gap:8px;margin:12px 0}\n    .addr-box{\n      display:flex;align-items:center;justify-content:space-between;gap:10px;\n      padding:10px 12px;border-radius:9px;background:#080a0d;border:1px solid var(--line);\n      font-family:var(--mono);font-size:11.5px;word-break:break-all;\n    }\n\n    /* Footer */\n    footer{\n      margin-top:64px;border-top:1px solid var(--line-soft);padding:28px 0 42px;\n      color:var(--muted);font-size:12px;\n    }\n    .foot-in{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px}\n    .foot-links{display:flex;flex-wrap:wrap;gap:16px;font-family:var(--mono);font-size:11px}\n    .foot-links a{text-decoration:none;color:var(--muted);transition:color .15s}\n    .foot-links a:hover{color:var(--mint)}\n\n    /* Responsive (Mobile 390px & Tablet) */\n    @media (max-width: 960px){\n      .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}\n      .two-col,.plan-grid,.form-grid{grid-template-columns:1fr}\n      .nav{display:none}\n    }\n    @media (max-width: 560px){\n      .wrap,.topbar-in{padding-left:14px;padding-right:14px}\n      .hero{padding:36px 0 22px}\n      .live-pill{display:none}\n      .stats-grid{grid-template-columns:1fr 1fr;gap:9px}\n      .stat-v{font-size:20px}\n      .input.search{width:100%}\n      .filters{width:100%}\n      .controls{padding:13px}\n    }\n  </style>\n</head>\n<body>\n  <header class=\"topbar\">\n    <div class=\"topbar-in\">\n      <a class=\"brand\" href=\"/\">\n        <span class=\"brand-mark\">A</span>\n        <span>CROSSARB</span>\n      </a>\n      <nav class=\"nav\" aria-label=\"Primary\">\n        <a href=\"#scanner\">Scanner</a>\n        <a href=\"#alerts\">Push Alerts</a>\n        <a href=\"#mcp\">MCP &amp; API</a>\n        <a href=\"#pricing\">Pro USDC</a>\n      </nav>\n      <div class=\"top-right\">\n        <span class=\"live-pill\"><span class=\"dot\"></span>LIVE FEED</span>\n        <span id=\"pro-chip\" class=\"pro-chip\">PRO ACTIVE</span>\n        <button id=\"signout-btn\" class=\"btn ghost sm\" data-action=\"signout\" hidden>Sign out</button>\n        <button class=\"btn primary sm\" data-action=\"open-pro\">Unlock Pro</button>\n      </div>\n    </div>\n  </header>\n\n  <main class=\"wrap\">\n    <section class=\"hero\">\n      <div class=\"eyebrow\">Polymarket &times; Kalshi &times; Limitless Base &middot; Zero-KYC Cross-Venue Desk</div>\n      <h1>Spot <em>exact</em> cross-venue prediction arbs before fees eat the spread.</h1>\n      <p class=\"lede\">\n        <strong>CrossArb</strong> pairs identical Polymarket and Kalshi contracts using strict entity, date, and Fed/team/candidate bucket matching &mdash; never fuzzy noise. Every row calculates exact Dutch-book cost (<code>YES_ask + NO_ask</code>), Kalshi&rsquo;s dynamic taker fee (<code>ceil(0.07&middot;P&middot;(1-P))</code>), annualized APR, and &ge;2% probability divergences.\n      </p>\n      <div class=\"hero-actions\">\n        <a class=\"btn primary\" href=\"#scanner\">Explore Live Spreads</a>\n        <button class=\"btn ghost\" data-action=\"open-pro\">Activate Pro ($7/7d &middot; $19/30d USDC)</button>\n        <a class=\"btn ghost\" href=\"#mcp\">Free MCP Server</a>\n      </div>\n    </section>\n\n    <section class=\"stats-grid\" aria-label=\"Live summary metrics\">\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Matched Pairs</div>\n        <div id=\"st-matched\" class=\"stat-v\">&mdash;</div>\n        <div id=\"st-scanned\" class=\"stat-sub\">Scanning venues&hellip;</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Net Arbs (Post-Fee)</div>\n        <div id=\"st-net\" class=\"stat-v mint\">&mdash;</div>\n        <div id=\"st-best-net\" class=\"stat-sub\">Net cost &lt; $1.00</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Pure Arbs (&lt; $1)</div>\n        <div id=\"st-pure\" class=\"stat-v gold\">&mdash;</div>\n        <div id=\"st-best-gross\" class=\"stat-sub\">Gross cost &lt; $1.00</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Divergences (&ge; 2%)</div>\n        <div id=\"st-div\" class=\"stat-v azure\">&mdash;</div>\n        <div id=\"st-max-mid\" class=\"stat-sub\">Mid-price spread</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Tier &amp; Refresh</div>\n        <div id=\"st-tier\" class=\"stat-v\">FREE</div>\n        <div id=\"st-updated\" class=\"stat-sub\">Top 10 preview</div>\n      </div>\n    </section>\n\n    <div class=\"venue-bar\">\n      <div class=\"venue-chips\">\n        <span id=\"vc-poly\" class=\"vchip\"><span class=\"vdot\"></span>Polymarket: &mdash;</span>\n        <span id=\"vc-kalshi\" class=\"vchip\"><span class=\"vdot\"></span>Kalshi: &mdash;</span>\n        <span id=\"vc-limitless\" class=\"vchip\"><span class=\"vdot\"></span>Limitless Base: &mdash;</span>\n      </div>\n      <div>Strict matcher threshold: <strong>&ge; 65% confidence</strong> &middot; Auto-refresh 45s</div>\n    </div>\n\n    <section id=\"scanner\" class=\"panel\" aria-label=\"Live arbitrage scanner\">\n      <div class=\"controls\">\n        <div class=\"tabs\" role=\"tablist\">\n          <button class=\"tab active\" data-tab=\"all\" role=\"tab\" aria-selected=\"true\">All Matched</button>\n          <button class=\"tab\" data-tab=\"arb\" role=\"tab\" aria-selected=\"false\">Pure Arbs &lt; $1</button>\n          <button class=\"tab\" data-tab=\"divergence\" role=\"tab\" aria-selected=\"false\">Divergences &ge; 2%</button>\n        </div>\n        <div class=\"filters\">\n          <input id=\"f-query\" class=\"input search\" type=\"search\" placeholder=\"Filter Fed, Rubio, NBA, 49ers…\">\n          <select id=\"f-cat\" class=\"select\" aria-label=\"Category filter\">\n            <option value=\"\">All Categories (Pro)</option>\n            <option value=\"macro\">Macro</option>\n            <option value=\"politics\">Politics</option>\n            <option value=\"sports\">Sports</option>\n            <option value=\"crypto\">Crypto</option>\n          </select>\n          <button class=\"btn ghost sm\" data-action=\"refresh\">Refresh</button>\n          <button id=\"csv-btn\" class=\"btn ghost sm\" data-action=\"download-csv\">CSV (Pro)</button>\n        </div>\n      </div>\n\n      <div class=\"table-wrap\">\n        <table>\n          <thead>\n            <tr>\n              <th>Market</th>\n              <th>Direction</th>\n              <th>Poly Ask</th>\n              <th>Kalshi Ask</th>\n              <th>Combined Cost</th>\n              <th>Gross / Net Edge</th>\n              <th>Confidence</th>\n              <th>Close</th>\n              <th>Direct Links</th>\n            </tr>\n          </thead>\n          <tbody id=\"spreads-body\">\n            <tr><td colspan=\"9\" class=\"empty-row\">Loading live Polymarket &amp; Kalshi orderbooks&hellip;</td></tr>\n          </tbody>\n        </table>\n      </div>\n\n      <div class=\"risk-note\">\n        <span><strong>Resolution-Rule Notice:</strong> Polymarket settles via UMA Optimistic Oracle; Kalshi settles via CFTC contract rules. Always confirm identical resolution dates &amp; sources before executing both legs.</span>\n        <span id=\"tier-banner\" class=\"mono\">Showing Free Top 10 &middot; <a href=\"#pricing\" style=\"color:var(--mint)\">Unlock 100 pairs &rarr;</a></span>\n      </div>\n    </section>\n\n    <section id=\"alerts\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Real-Time Discord &amp; Telegram Push Alerts</h2>\n          <p class=\"sec-sub\">Cron scanner runs every 3 minutes (<code>*/3 * * * *</code>) with 6-hour deduplication per pair.</p>\n        </div>\n      </div>\n      <div class=\"card\">\n        <div id=\"alerts-locked\">\n          <h3>Pro Push Alerts Desk</h3>\n          <p>Receive instant Discord Embed or Telegram alerts whenever a matched Polymarket &times; Kalshi pair crosses your gross edge or mid-spread threshold. Activate a $7/7d or $19/30d USDC pass to configure webhooks.</p>\n          <button class=\"btn primary\" data-action=\"open-pro\">Unlock Pro Alerts ($7 USDC)</button>\n        </div>\n        <form id=\"alerts-form\" hidden>\n          <div class=\"form-grid\">\n            <div class=\"field full\">\n              <label for=\"a-discord\">Discord Webhook URL</label>\n              <input id=\"a-discord\" class=\"input\" type=\"url\" placeholder=\"https://discord.com/api/webhooks/123456789/token\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-tg\">Telegram Chat ID or @channel</label>\n              <input id=\"a-tg\" class=\"input\" type=\"text\" placeholder=\"-1001234567890 or @my_desk\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-query\">Optional Keyword Filter</label>\n              <input id=\"a-query\" class=\"input\" type=\"text\" placeholder=\"e.g. Fed, NBA, recession\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-edge\">Min Gross Edge % (Arbs)</label>\n              <input id=\"a-edge\" class=\"input\" type=\"number\" step=\"0.1\" value=\"0.5\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-spread\">Min Mid Spread % (Divergences)</label>\n              <input id=\"a-spread\" class=\"input\" type=\"number\" step=\"0.1\" value=\"2.0\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-conf\">Min Match Confidence (65-100)</label>\n              <input id=\"a-conf\" class=\"input\" type=\"number\" min=\"65\" max=\"100\" value=\"80\">\n            </div>\n            <div class=\"field\" style=\"justify-content:flex-end\">\n              <label class=\"check-row\"><input id=\"a-only-arbs\" type=\"checkbox\"> Alert on Pure Arbs (&lt; $1) only</label>\n            </div>\n          </div>\n          <div class=\"hero-actions\" style=\"margin-top:18px\">\n            <button type=\"submit\" class=\"btn primary sm\">Save Alert Rule</button>\n            <button type=\"button\" class=\"btn ghost sm\" data-action=\"test-alert\">Send Test Alert</button>\n            <button type=\"button\" class=\"btn danger sm\" data-action=\"delete-alert\">Delete Rule</button>\n          </div>\n          <div id=\"alerts-status\" class=\"status-msg\"></div>\n        </form>\n      </div>\n    </section>\n\n    <section id=\"mcp\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Free Streamable HTTP MCP &amp; REST API</h2>\n          <p class=\"sec-sub\">Connect Claude Desktop, Cursor, Windsurf, or Codex directly to live Polymarket &times; Kalshi spreads.</p>\n        </div>\n      </div>\n      <div class=\"two-col\">\n        <div class=\"card\">\n          <h3>MCP 2025-03-26 (3 Tools)</h3>\n          <p><code>get_cross_venue_arbs</code> (free top 10), <code>search_matched_markets</code> (free keyword search), and <code>get_pro_cross_venue_arbs</code> (up to 100 pairs + filters).</p>\n<pre>{\n  \"mcpServers\": {\n    \"crossarb\": {\n      \"url\": \"https://arb.monis.dpdns.org/mcp\"\n    }\n  }\n}</pre>\n        </div>\n        <div class=\"card\">\n          <h3>Zero-Auth REST Quickstart</h3>\n          <p>Query live matched spreads or search by topic directly from any script or trading bot.</p>\n<pre>curl -sS \"https://arb.monis.dpdns.org/api/spreads?tab=arb\"\n\n# Pro API (up to 100 pairs, filters &amp; CSV):\ncurl -sS \"https://arb.monis.dpdns.org/api/pro/spreads?format=csv\" \\\n  -H \"Authorization: Bearer arb_...\"</pre>\n        </div>\n      </div>\n    </section>\n\n    <section id=\"pricing\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Self-Serve Base &amp; Solana USDC Passes</h2>\n          <p class=\"sec-sub\">Zero KYC, zero Stripe, zero accounts. On-chain USDC verification issues a stateless HMAC key instantly.</p>\n        </div>\n      </div>\n      <div class=\"plan-grid\">\n        <div class=\"plan-card\">\n          <div>\n            <div class=\"eyebrow\" style=\"margin-bottom:8px\">7-Day Pass</div>\n            <div class=\"price\">$7 <span>USDC / 7 days</span></div>\n            <ul class=\"plan-list\" style=\"margin-top:14px\">\n              <li>Up to 100 live matched Polymarket &times; Kalshi pairs</li>\n              <li>Full category, edge, confidence &amp; spread filters + CSV export</li>\n              <li>Real-time Discord Webhook &amp; Telegram push alerts (every 3 min)</li>\n              <li>Pro MCP tool <code>get_pro_cross_venue_arbs</code></li>\n            </ul>\n          </div>\n          <button class=\"btn ghost\" data-action=\"open-pro\" data-plan-pick=\"pass7\">Activate 7-Day Pass ($7 USDC)</button>\n        </div>\n        <div class=\"plan-card featured\">\n          <div>\n            <div class=\"eyebrow\" style=\"margin-bottom:8px;color:var(--mint)\">Pro 30 &middot; Best Value</div>\n            <div class=\"price\">$19 <span>USDC / 30 days</span></div>\n            <ul class=\"plan-list\" style=\"margin-top:14px\">\n              <li>Everything in 7-Day Pass for a full 30-day trading cycle</li>\n              <li>Covers FOMC meetings, macro releases, sports &amp; election cycles</li>\n              <li>Stateless <code>arb_...</code> Bearer key with idempotent KV replay protection</li>\n              <li>Pay on Base or Solana USDC &mdash; instant self-service verification</li>\n            </ul>\n          </div>\n          <button class=\"btn primary\" data-action=\"open-pro\" data-plan-pick=\"pro30\">Activate Pro 30 ($19 USDC)</button>\n        </div>\n      </div>\n    </section>\n  </main>\n\n  <footer>\n    <div class=\"wrap foot-in\">\n      <div class=\"mono\">CrossArb v1.0.0 &middot; Read-only cross-venue analytics, not financial advice.</div>\n      <div class=\"foot-links\">\n        <a href=\"https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb\" rel=\"noopener\">Glama MCP</a>\n        <a href=\"https://sharp.monis.dpdns.org\" rel=\"noopener\">Sharp</a>\n        <a href=\"https://funding.monis.dpdns.org\" rel=\"noopener\">FundingRadar</a>\n        <a href=\"https://tools.monis.dpdns.org/polymarket-calc\" rel=\"noopener\">MoniTools</a>\n        <a href=\"/openapi.json\">OpenAPI</a>\n        <a href=\"/llms.txt\">llms.txt</a>\n        <a href=\"/server.json\">server.json</a>\n      </div>\n    </div>\n  </footer>\n\n  <div id=\"modal\" class=\"modal-bg\" hidden>\n    <div class=\"modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modal-title\">\n      <div class=\"modal-head\">\n        <h2 id=\"modal-title\">Activate CrossArb Pro</h2>\n        <button class=\"btn ghost sm\" data-action=\"close-modal\">Close</button>\n      </div>\n      <p style=\"margin:0 0 12px;color:var(--muted);font-size:13px;line-height:1.55\">\n        Send <strong>7 USDC</strong> (7-day pass) or <strong>19 USDC</strong> (30-day Pro) on Base or Solana, then paste the transaction hash below to mint your <code>arb_...</code> key.\n      </p>\n      <div class=\"chain-tabs\">\n        <button class=\"tab active\" data-chain=\"base\">Base USDC</button>\n        <button class=\"tab\" data-chain=\"solana\">Solana USDC</button>\n      </div>\n      <div class=\"field\" style=\"margin-bottom:12px\">\n        <label id=\"pay-label\">Send Base USDC to</label>\n        <div class=\"addr-box\">\n          <span id=\"pay-addr\">0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C</span>\n          <button class=\"btn ghost sm\" data-action=\"copy-addr\">Copy</button>\n        </div>\n      </div>\n      <div class=\"field\" style=\"margin-bottom:12px\">\n        <label for=\"tx-input\">Transaction Hash / Signature</label>\n        <input id=\"tx-input\" class=\"input\" type=\"text\" placeholder=\"0x... (Base) or base58 signature (Solana)\">\n      </div>\n      <div class=\"hero-actions\" style=\"margin-top:10px\">\n        <button id=\"activate-btn\" class=\"btn primary sm\" data-action=\"activate\">Verify On-Chain &amp; Activate</button>\n      </div>\n      <div id=\"activate-status\" class=\"status-msg\"></div>\n\n      <hr style=\"border:0;border-top:1px solid var(--line-soft);margin:18px 0\">\n      <div class=\"field\">\n        <label for=\"existing-key\">Already have an arb_... Pro key?</label>\n        <div style=\"display:flex;gap:8px\">\n          <input id=\"existing-key\" class=\"input\" style=\"flex:1\" type=\"text\" placeholder=\"arb_...\">\n          <button class=\"btn ghost sm\" data-action=\"use-key\">Apply Key</button>\n        </div>\n      </div>\n    </div>\n  </div>\n\n  <script>\n    (() => {\n      const $ = (s) => document.querySelector(s);\n      const $$ = (s) => [...document.querySelectorAll(s)];\n      const STORAGE_KEY = \"crossarb_pro_key_v1\";\n      const PAY = {\n        base: {\n          label: \"Send Base USDC (0x8335…2913) to\",\n          addr: \"0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C\"\n        },\n        solana: {\n          label: \"Send Solana USDC (EPjF…TDt1v) to\",\n          addr: \"AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA\"\n        }\n      };\n\n      const state = {\n        key: localStorage.getItem(STORAGE_KEY) || \"\",\n        tab: \"all\",\n        chain: \"base\",\n        query: \"\",\n        category: \"\",\n        timer: null\n      };\n\n      function esc(str) {\n        return String(str ?? \"\")\n          .replace(/&/g, \"&amp;\")\n          .replace(/</g, \"&lt;\")\n          .replace(/>/g, \"&gt;\")\n          .replace(/\"/g, \"&quot;\");\n      }\n\n      function fmtPct(v, signed = false) {\n        const n = Number(v);\n        if (!Number.isFinite(n)) return \"—\";\n        return `${signed && n > 0 ? \"+\" : \"\"}${n.toFixed(2)}%`;\n      }\n\n      function fmtPrice(v) {\n        const n = Number(v);\n        if (!Number.isFinite(n)) return \"—\";\n        return `$${n.toFixed(3)}`;\n      }\n\n      function fmtDays(d) {\n        if (d === null || d === undefined || !Number.isFinite(Number(d))) return \"—\";\n        const n = Number(d);\n        return n >= 100 ? `${Math.round(n)}d` : `${n.toFixed(1)}d`;\n      }\n\n      function badgeFor(o) {\n        if (o.opportunityType === \"ARB_NET\") return '<span class=\"badge net\">NET ARB</span>';\n        if (o.opportunityType === \"ARB_GROSS\") return '<span class=\"badge gross\">GROSS ARB</span>';\n        if (o.opportunityType === \"DIVERGENCE\") return '<span class=\"badge div\">DIVERGENCE</span>';\n        return '<span class=\"badge track\">MATCHED</span>';\n      }\n\n      function renderRows(opps) {\n        const tbody = $(\"#spreads-body\");\n        if (!opps.length) {\n          tbody.innerHTML = '<tr><td colspan=\"9\" class=\"empty-row\">No matched markets fit this filter right now. Try \"All Matched\" or clear your search.</td></tr>';\n          return;\n        }\n        tbody.innerHTML = opps.map((o) => {\n          const grossCls = o.grossEdgePct > 0 ? (o.netEdgePct > 0 ? \"num-pos\" : \"num-warn\") : \"num-neg\";\n          const netCls = o.netEdgePct > 0 ? \"num-pos\" : \"num-neg\";\n          const apr = o.annualizedApr != null ? `${o.annualizedApr.toFixed(1)}% APR` : \"—\";\n          return `<tr>\n            <td>\n              <div class=\"mkt-title\">${esc(o.title)}</div>\n              <div class=\"mkt-meta\">\n                ${badgeFor(o)}\n                <span class=\"badge cat\">${esc(o.category)}</span>\n                <span>${esc(o.kalshi?.ticker || \"\")}</span>\n              </div>\n            </td>\n            <td class=\"dir-cell\">\n              <div>${esc(o.directionLabel)}</div>\n              <span class=\"sub-num\">Mid spread: <span class=\"${o.midSpreadPct >= 2 ? \"num-div\" : \"\"}\">${o.midSpreadPct.toFixed(2)}%</span></span>\n            </td>\n            <td class=\"mono\">\n              <strong>${fmtPrice(o.polyLegPrice)}</strong>\n              <span class=\"sub-num\">${esc(o.polyLegOutcome)} ask (mid ${fmtPrice(o.polymarket?.yesMid)})</span>\n            </td>\n            <td class=\"mono\">\n              <strong>${fmtPrice(o.kalshiLegPrice)}</strong>\n              <span class=\"sub-num\">${esc(o.kalshiLegOutcome)} ask (mid ${fmtPrice(o.kalshi?.yesMid)})</span>\n            </td>\n            <td class=\"mono\">\n              <strong class=\"${o.bestCost < 1 ? \"num-pos\" : \"\"}\">${fmtPrice(o.bestCost)}</strong>\n              <span class=\"sub-num\">Fee $${Number(o.estimatedFee || 0).toFixed(2)} &rarr; net ${fmtPrice(o.netCost)}</span>\n            </td>\n            <td class=\"mono\">\n              <span class=\"${grossCls}\">${fmtPct(o.grossEdgePct, true)}</span> / <span class=\"${netCls}\">${fmtPct(o.netEdgePct, true)}</span>\n              <span class=\"sub-num\">${esc(apr)}</span>\n            </td>\n            <td>\n              <span class=\"conf-pill\">${o.matchConfidence}%</span>\n              <span class=\"sub-num mono\">${esc(o.matchedBy)}</span>\n            </td>\n            <td class=\"mono\">${fmtDays(o.daysToClose)}</td>\n            <td>\n              <div class=\"links-cell\">\n                <a class=\"vlink\" href=\"${esc(o.polymarket?.url || \"#\")}\" target=\"_blank\" rel=\"noopener\">Poly &#8599;</a>\n                <a class=\"vlink\" href=\"${esc(o.kalshi?.url || \"#\")}\" target=\"_blank\" rel=\"noopener\">Kalshi &#8599;</a>\n              </div>\n            </td>\n          </tr>`;\n        }).join(\"\");\n      }\n\n      function syncAuthUi() {\n        const isPro = Boolean(state.key);\n        $(\"#pro-chip\").classList.toggle(\"on\", isPro);\n        $(\"#signout-btn\").hidden = !isPro;\n        $(\"#alerts-locked\").hidden = isPro;\n        $(\"#alerts-form\").hidden = !isPro;\n        $(\"#st-tier\").textContent = isPro ? \"PRO\" : \"FREE\";\n        $(\"#st-tier\").className = isPro ? \"stat-v mint\" : \"stat-v\";\n      }\n\n      async function load() {\n        const isPro = Boolean(state.key);\n        const params = new URLSearchParams();\n        if (state.tab !== \"all\") params.set(isPro ? \"type\" : \"tab\", state.tab);\n        if (state.query) params.set(\"query\", state.query);\n        if (isPro && state.category) params.set(\"category\", state.category);\n        const endpoint = isPro ? `/api/pro/spreads?${params}` : `/api/spreads?${params}`;\n        const headers = isPro ? { authorization: `Bearer ${state.key}` } : {};\n\n        try {\n          const res = await fetch(endpoint, { headers });\n          const data = await res.json();\n          if (!res.ok) {\n            if (isPro && res.status === 401) {\n              state.key = \"\";\n              localStorage.removeItem(STORAGE_KEY);\n              syncAuthUi();\n              return load();\n            }\n            throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          }\n          const st = data.stats || {};\n          $(\"#st-matched\").textContent = st.matchedPairs ?? 0;\n          $(\"#st-scanned\").textContent = `${st.polymarketMarkets ?? 0} Poly × ${st.kalshiMarkets ?? 0} Kalshi`;\n          $(\"#st-net\").textContent = st.netArbs ?? 0;\n          $(\"#st-best-net\").textContent = `Best net: ${fmtPct(st.bestNetEdgePct, true)}`;\n          $(\"#st-pure\").textContent = st.pureArbs ?? 0;\n          $(\"#st-best-gross\").textContent = `Best gross: ${fmtPct(st.bestGrossEdgePct, true)}`;\n          $(\"#st-div\").textContent = st.divergences ?? 0;\n          $(\"#st-max-mid\").textContent = `Max spread: ${Number(st.maxMidSpreadPct || 0).toFixed(2)}%`;\n          $(\"#st-updated\").textContent = `${data.count}/${st.matched ?? data.count} shown · ${data.elapsedMs ?? 0}ms`;\n\n          const src = data.sources || {};\n          $(\"#vc-poly\").innerHTML = `<span class=\"vdot\"></span>Polymarket: ${src.polymarket?.markets ?? 0}`;\n          $(\"#vc-kalshi\").innerHTML = `<span class=\"vdot\"></span>Kalshi: ${src.kalshi?.markets ?? 0}`;\n          const limOk = src.limitless?.ok;\n          $(\"#vc-limitless\").className = limOk ? \"vchip\" : \"vchip warn\";\n          $(\"#vc-limitless\").innerHTML = `<span class=\"vdot\"></span>Limitless Base: ${limOk ? (src.limitless.markets ?? 0) : \"standby\"}`;\n\n          $(\"#tier-banner\").innerHTML = isPro\n            ? `Pro active · showing ${data.count} of ${st.matched ?? data.count} matched pairs`\n            : `Showing Free Top ${data.count} of ${st.matchedPairs ?? data.count} matched · <a href=\"#pricing\" style=\"color:var(--mint)\">Unlock 100 pairs &rarr;</a>`;\n\n          renderRows(data.opportunities || []);\n        } catch (err) {\n          $(\"#spreads-body\").innerHTML = `<tr><td colspan=\"9\" class=\"empty-row\">Feed temporarily unavailable: ${esc(err.message)}</td></tr>`;\n        }\n      }\n\n      async function loadAlerts() {\n        if (!state.key) return;\n        try {\n          const res = await fetch(\"/api/pro/alerts\", { headers: { authorization: `Bearer ${state.key}` } });\n          const data = await res.json();\n          if (!res.ok || !data.alert) return;\n          const a = data.alert;\n          $(\"#a-discord\").value = a.discordWebhookUrl || \"\";\n          $(\"#a-tg\").value = a.telegramChatId || \"\";\n          $(\"#a-query\").value = a.query || \"\";\n          $(\"#a-edge\").value = a.minGrossEdgePct ?? 0.5;\n          $(\"#a-spread\").value = a.minMidSpreadPct ?? 2.0;\n          $(\"#a-conf\").value = a.minConfidence ?? 80;\n          $(\"#a-only-arbs\").checked = Boolean(a.onlyArbs);\n        } catch { /* ignore */ }\n      }\n\n      async function saveAlerts(e) {\n        e.preventDefault();\n        const msg = $(\"#alerts-status\");\n        msg.className = \"status-msg\";\n        msg.textContent = \"Saving alert configuration…\";\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\", authorization: `Bearer ${state.key}` },\n            body: JSON.stringify({\n              discordWebhookUrl: $(\"#a-discord\").value.trim() || null,\n              telegramChatId: $(\"#a-tg\").value.trim() || null,\n              query: $(\"#a-query\").value.trim(),\n              minGrossEdgePct: Number($(\"#a-edge\").value),\n              minMidSpreadPct: Number($(\"#a-spread\").value),\n              minConfidence: Number($(\"#a-conf\").value),\n              onlyArbs: $(\"#a-only-arbs\").checked,\n              enabled: true\n            })\n          });\n          const data = await res.json();\n          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Saved (${data.storage}). Cron checks every 3 minutes with 6h dedup.`;\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      async function testAlert() {\n        const msg = $(\"#alerts-status\");\n        msg.className = \"status-msg\";\n        msg.textContent = \"Sending test alert…\";\n        try {\n          const res = await fetch(\"/api/pro/alerts/test\", {\n            method: \"POST\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (!res.ok || !data.delivered) throw new Error(data?.error?.message || \"Test delivery failed\");\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Test alert delivered (HTTP ${data.httpStatus ?? 200}).`;\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      async function deleteAlert() {\n        const msg = $(\"#alerts-status\");\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"DELETE\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          $(\"#a-discord\").value = \"\";\n          $(\"#a-tg\").value = \"\";\n          msg.className = \"status-msg ok\";\n          msg.textContent = \"Alert rule deleted.\";\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      async function activate() {\n        const msg = $(\"#activate-status\");\n        const txHash = $(\"#tx-input\").value.trim();\n        if (!txHash) {\n          msg.className = \"status-msg err\";\n          msg.textContent = \"Paste your Base or Solana USDC transaction hash first.\";\n          return;\n        }\n        $(\"#activate-btn\").disabled = true;\n        msg.className = \"status-msg\";\n        msg.textContent = `Verifying on-chain ${state.chain} USDC transfer…`;\n        try {\n          const res = await fetch(\"/api/activate\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({ chain: state.chain, txHash })\n          });\n          const data = await res.json();\n          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          state.key = data.apiKey;\n          localStorage.setItem(STORAGE_KEY, data.apiKey);\n          syncAuthUi();\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Activated ${data.plan}! Key saved locally (${data.apiKey.slice(0, 18)}…).`;\n          load();\n          loadAlerts();\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        } finally {\n          $(\"#activate-btn\").disabled = false;\n        }\n      }\n\n      function setChain(chain) {\n        state.chain = chain === \"solana\" ? \"solana\" : \"base\";\n        $$(\"[data-chain]\").forEach((el) => el.classList.toggle(\"active\", el.dataset.chain === state.chain));\n        $(\"#pay-label\").textContent = PAY[state.chain].label;\n        $(\"#pay-addr\").textContent = PAY[state.chain].addr;\n      }\n\n      async function downloadCsv() {\n        if (!state.key) {\n          $(\"#modal\").hidden = false;\n          return;\n        }\n        const params = new URLSearchParams({ format: \"csv\" });\n        if (state.tab !== \"all\") params.set(\"type\", state.tab);\n        if (state.query) params.set(\"query\", state.query);\n        if (state.category) params.set(\"category\", state.category);\n        const res = await fetch(`/api/pro/spreads?${params}`, {\n          headers: { authorization: `Bearer ${state.key}` }\n        });\n        if (!res.ok) return;\n        const blob = await res.blob();\n        const url = URL.createObjectURL(blob);\n        const a = document.createElement(\"a\");\n        a.href = url;\n        a.download = `crossarb-spreads-${new Date().toISOString().slice(0, 10)}.csv`;\n        a.click();\n        URL.revokeObjectURL(url);\n      }\n\n      document.addEventListener(\"click\", (e) => {\n        const t = e.target.closest(\"[data-action], [data-tab], [data-chain]\");\n        if (!t) return;\n        if (t.dataset.tab) {\n          state.tab = t.dataset.tab;\n          $$(\"[data-tab]\").forEach((b) => {\n            const on = b === t;\n            b.classList.toggle(\"active\", on);\n            b.setAttribute(\"aria-selected\", String(on));\n          });\n          load();\n          return;\n        }\n        if (t.dataset.chain) {\n          setChain(t.dataset.chain);\n          return;\n        }\n        const act = t.dataset.action;\n        if (act === \"open-pro\") $(\"#modal\").hidden = false;\n        else if (act === \"close-modal\") $(\"#modal\").hidden = true;\n        else if (act === \"refresh\") load();\n        else if (act === \"activate\") activate();\n        else if (act === \"download-csv\") downloadCsv();\n        else if (act === \"test-alert\") testAlert();\n        else if (act === \"delete-alert\") deleteAlert();\n        else if (act === \"copy-addr\") {\n          navigator.clipboard?.writeText(PAY[state.chain].addr).catch(() => {});\n        } else if (act === \"use-key\") {\n          const k = $(\"#existing-key\").value.trim();\n          if (k.startsWith(\"arb_\")) {\n            state.key = k;\n            localStorage.setItem(STORAGE_KEY, k);\n            syncAuthUi();\n            $(\"#modal\").hidden = true;\n            load();\n            loadAlerts();\n          }\n        } else if (act === \"signout\") {\n          state.key = \"\";\n          localStorage.removeItem(STORAGE_KEY);\n          syncAuthUi();\n          load();\n        }\n      });\n\n      let searchTimer = null;\n      $(\"#f-query\").addEventListener(\"input\", (e) => {\n        clearTimeout(searchTimer);\n        searchTimer = setTimeout(() => {\n          state.query = e.target.value.trim();\n          load();\n        }, 320);\n      });\n\n      $(\"#f-cat\").addEventListener(\"change\", (e) => {\n        if (!state.key && e.target.value) {\n          e.target.value = \"\";\n          $(\"#modal\").hidden = false;\n          return;\n        }\n        state.category = e.target.value;\n        load();\n      });\n\n      $(\"#alerts-form\").addEventListener(\"submit\", saveAlerts);\n      $(\"#modal\").addEventListener(\"click\", (e) => {\n        if (e.target === $(\"#modal\")) $(\"#modal\").hidden = true;\n      });\n      document.addEventListener(\"keydown\", (e) => {\n        if (e.key === \"Escape\" && !$(\"#modal\").hidden) $(\"#modal\").hidden = true;\n      });\n\n      syncAuthUi();\n      load();\n      if (state.key) loadAlerts();\n      state.timer = setInterval(() => {\n        if (document.visibilityState === \"visible\") load();\n      }, 45000);\n    })();\n  </script>\n</body>\n</html>\n";
+const PAGE_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>CrossArb — Polymarket vs Kalshi Cross-Venue Arbitrage &amp; Spread Scanner</title>\n  <meta name=\"description\" content=\"Real-time Polymarket vs Kalshi (+ Limitless Base) prediction-market arbitrage &amp; divergence scanner. Exact Kalshi fee math, Discord/Telegram push alerts, free MCP server, and Base/Solana USDC Pro passes.\">\n  <meta name=\"theme-color\" content=\"#07090b\">\n  <meta property=\"og:title\" content=\"CrossArb — Polymarket vs Kalshi Arbitrage &amp; Spread Scanner\">\n  <meta property=\"og:description\" content=\"Strict entity/date/bucket matching across Polymarket &amp; Kalshi with exact Dutch-book cost, Kalshi taker fee math, and >=2% probability divergences.\">\n  <meta property=\"og:type\" content=\"website\">\n  <meta property=\"og:url\" content=\"https://arb.monis.dpdns.org/\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <style>\n    :root{\n      --bg:#07090b;\n      --panel:#0d1014;\n      --panel-2:#12161c;\n      --line:#21262e;\n      --line-soft:rgba(255,255,255,.075);\n      --text:#eef1f4;\n      --muted:#949ca8;\n      --muted-2:#666f7d;\n      --mint:#34f5a6;\n      --gold:#fbbf24;\n      --azure:#60a5fa;\n      --red:#fb7185;\n      --serif:\"Iowan Old Style\",\"Palatino Linotype\",\"Book Antiqua\",Palatino,Georgia,serif;\n      --mono:\"SFMono-Regular\",ui-monospace,Menlo,Consolas,monospace;\n      --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n    }\n    *{box-sizing:border-box}\n    [hidden]{display:none!important}\n    html{scroll-behavior:smooth;overflow-x:hidden}\n    body{\n      margin:0;\n      min-height:100vh;\n      overflow-x:hidden;\n      color:var(--text);\n      background:\n        radial-gradient(1050px 540px at 6% -10%,rgba(52,245,166,.10),transparent 60%),\n        radial-gradient(880px 480px at 94% -8%,rgba(251,191,36,.07),transparent 56%),\n        var(--bg);\n      font-family:var(--sans);\n      -webkit-font-smoothing:antialiased;\n      text-rendering:optimizeLegibility;\n    }\n    a{color:inherit}\n    button,input,select{font:inherit}\n    button{cursor:pointer}\n    ::selection{background:var(--mint);color:#07090b}\n    .wrap{max-width:1280px;margin:0 auto;padding:0 24px}\n\n    /* Topbar */\n    .topbar{\n      position:sticky;top:0;z-index:50;\n      border-bottom:1px solid var(--line-soft);\n      background:rgba(7,9,11,.84);\n      backdrop-filter:blur(16px);\n    }\n    .topbar-in{\n      max-width:1280px;margin:0 auto;padding:14px 24px;\n      display:flex;align-items:center;justify-content:space-between;gap:14px;\n    }\n    .brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-family:var(--mono);font-size:12px;letter-spacing:.2em;font-weight:700;white-space:nowrap}\n    .brand-mark{\n      width:30px;height:30px;border-radius:8px;background:var(--mint);color:#07090b;\n      display:grid;place-items:center;font-family:var(--serif);font-size:17px;font-weight:800;letter-spacing:0;\n      box-shadow:0 0 24px rgba(52,245,166,.22);\n    }\n    .nav{display:flex;align-items:center;gap:22px;font-family:var(--mono);font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}\n    .nav a{text-decoration:none;transition:color .16s}\n    .nav a:hover{color:var(--mint)}\n    .top-right{display:flex;align-items:center;gap:10px}\n    .live-pill{\n      display:inline-flex;align-items:center;gap:7px;padding:6px 11px;border-radius:999px;\n      border:1px solid rgba(52,245,166,.26);background:rgba(52,245,166,.07);\n      color:var(--mint);font-family:var(--mono);font-size:9px;letter-spacing:.14em;white-space:nowrap;\n    }\n    .dot{width:6px;height:6px;border-radius:50%;background:var(--mint);animation:pulse 2.2s infinite}\n    @keyframes pulse{\n      0%{box-shadow:0 0 0 0 rgba(52,245,166,.45)}\n      70%{box-shadow:0 0 0 7px rgba(52,245,166,0)}\n      100%{box-shadow:0 0 0 0 rgba(52,245,166,0)}\n    }\n    .pro-chip{\n      display:none;padding:6px 10px;border-radius:999px;background:var(--mint);color:#07090b;\n      font-family:var(--mono);font-size:9px;font-weight:800;letter-spacing:.12em;white-space:nowrap;\n    }\n    .pro-chip.on{display:inline-flex}\n\n    /* Buttons */\n    .btn{\n      display:inline-flex;align-items:center;justify-content:center;gap:7px;\n      min-height:40px;padding:0 16px;border-radius:9px;\n      text-decoration:none;font-family:var(--mono);font-size:11px;letter-spacing:.07em;\n      transition:transform .15s,border-color .15s,background .15s,color .15s;white-space:nowrap;\n    }\n    .btn:hover{transform:translateY(-1px)}\n    .btn.primary{background:var(--mint);border:1px solid var(--mint);color:#07090b;font-weight:800}\n    .btn.ghost{background:rgba(255,255,255,.025);border:1px solid var(--line);color:var(--text)}\n    .btn.ghost:hover{border-color:#3a4350}\n    .btn.danger{background:rgba(251,113,133,.10);border:1px solid rgba(251,113,133,.32);color:var(--red)}\n    .btn.sm{min-height:32px;padding:0 11px;font-size:10px}\n    .btn:disabled{opacity:.5;cursor:wait;transform:none}\n\n    /* Hero */\n    .hero{padding:64px 0 32px}\n    .eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);margin-bottom:18px}\n    h1{\n      font-family:var(--serif);font-weight:400;\n      font-size:clamp(38px,6.2vw,76px);\n      line-height:.98;letter-spacing:-.04em;margin:0;max-width:920px;\n    }\n    h1 em{font-style:italic;color:var(--mint)}\n    .lede{max-width:650px;margin:20px 0 0;color:#b4bcc8;font-size:15.5px;line-height:1.65}\n    .lede strong{color:var(--text);font-weight:600}\n    .hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}\n\n    /* Stats strip */\n    .stats-grid{\n      display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;\n      margin:26px 0 22px;\n    }\n    .stat-card{\n      background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 16px;\n    }\n    .stat-k{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}\n    .stat-v{font-family:var(--mono);font-size:24px;font-weight:700;margin-top:7px;font-variant-numeric:tabular-nums}\n    .stat-v.mint{color:var(--mint)}\n    .stat-v.gold{color:var(--gold)}\n    .stat-v.azure{color:var(--azure)}\n    .stat-sub{font-size:11.5px;color:var(--muted-2);margin-top:4px;font-family:var(--mono)}\n\n    /* Venue bar */\n    .venue-bar{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;\n      padding:11px 15px;border-radius:10px;border:1px solid var(--line-soft);background:rgba(13,16,20,.75);\n      font-family:var(--mono);font-size:11px;color:var(--muted);margin-bottom:22px;\n    }\n    .venue-chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}\n    .vchip{\n      display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;\n      border:1px solid var(--line);background:var(--panel-2);color:var(--text);font-size:10px;\n    }\n    .vchip .vdot{width:6px;height:6px;border-radius:50%;background:var(--mint)}\n    .vchip.warn .vdot{background:var(--gold)}\n\n    /* Controls & Tabs */\n    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}\n    .controls{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;\n      padding:16px 18px;border-bottom:1px solid var(--line-soft);\n    }\n    .tabs{display:flex;flex-wrap:wrap;gap:6px}\n    .tab{\n      padding:8px 13px;border-radius:8px;border:1px solid var(--line);background:transparent;\n      color:var(--muted);font-family:var(--mono);font-size:11px;letter-spacing:.04em;transition:all .15s;\n    }\n    .tab:hover{color:var(--text);border-color:#3a4350}\n    .tab.active{background:rgba(52,245,166,.12);border-color:rgba(52,245,166,.45);color:var(--mint);font-weight:700}\n    .filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px}\n    .input,.select{\n      background:var(--panel-2);border:1px solid var(--line);border-radius:8px;color:var(--text);\n      padding:8px 11px;font-size:12px;min-height:36px;outline:none;\n    }\n    .input:focus,.select:focus{border-color:rgba(52,245,166,.55)}\n    .input.search{width:210px}\n\n    /* Table */\n    .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}\n    table{width:100%;border-collapse:collapse;min-width:980px;font-size:12.5px}\n    th{\n      text-align:left;padding:11px 14px;font-family:var(--mono);font-size:10px;letter-spacing:.11em;\n      text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);\n      background:rgba(18,22,28,.75);white-space:nowrap;\n    }\n    td{\n      padding:13px 14px;border-bottom:1px solid var(--line-soft);vertical-align:middle;\n      font-variant-numeric:tabular-nums;\n    }\n    tbody tr:hover{background:rgba(255,255,255,.02)}\n    .mkt-title{font-weight:600;color:var(--text);line-height:1.38;max-width:300px}\n    .mkt-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:5px;font-family:var(--mono);font-size:10px;color:var(--muted)}\n    .badge{\n      display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;\n      font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;\n    }\n    .badge.net{background:rgba(52,245,166,.16);color:var(--mint);border:1px solid rgba(52,245,166,.38)}\n    .badge.gross{background:rgba(251,191,36,.15);color:var(--gold);border:1px solid rgba(251,191,36,.38)}\n    .badge.div{background:rgba(96,165,250,.15);color:var(--azure);border:1px solid rgba(96,165,250,.38)}\n    .badge.track{background:rgba(148,156,168,.12);color:var(--muted);border:1px solid rgba(148,156,168,.25)}\n    .badge.cat{background:rgba(255,255,255,.04);color:#b9c2cf;border:1px solid var(--line)}\n    .dir-cell{font-family:var(--mono);font-size:11px;line-height:1.45;white-space:nowrap}\n    .mono{font-family:var(--mono)}\n    .num-pos{color:var(--mint);font-weight:700}\n    .num-warn{color:var(--gold);font-weight:700}\n    .num-neg{color:var(--muted)}\n    .num-div{color:var(--azure);font-weight:700}\n    .sub-num{display:block;font-size:10.5px;color:var(--muted);margin-top:3px}\n    .conf-pill{\n      display:inline-flex;align-items:center;padding:3px 8px;border-radius:6px;\n      background:rgba(52,245,166,.10);border:1px solid rgba(52,245,166,.26);\n      color:var(--mint);font-family:var(--mono);font-size:11px;font-weight:700;\n    }\n    .links-cell{display:flex;gap:6px;white-space:nowrap}\n    .vlink{\n      display:inline-flex;align-items:center;gap:4px;padding:5px 9px;border-radius:7px;\n      border:1px solid var(--line);background:var(--panel-2);text-decoration:none;\n      font-family:var(--mono);font-size:10.5px;color:var(--text);transition:border-color .15s,color .15s;\n    }\n    .vlink:hover{border-color:var(--mint);color:var(--mint)}\n    .empty-row{padding:36px 20px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:12px}\n\n    .risk-note{\n      padding:12px 18px;border-top:1px solid var(--line-soft);background:rgba(251,191,36,.04);\n      color:#c9bfa4;font-size:12px;line-height:1.5;display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:center;\n    }\n\n    /* Sections */\n    .section{margin-top:44px}\n    .sec-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:18px}\n    .sec-title{font-family:var(--serif);font-size:32px;font-weight:400;margin:0;letter-spacing:-.02em}\n    .sec-sub{color:var(--muted);font-size:13.5px;margin:6px 0 0}\n    .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}\n    .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}\n    .card h3{margin:0 0 8px;font-family:var(--serif);font-size:22px;font-weight:400}\n    .card p{margin:0 0 14px;color:var(--muted);font-size:13.5px;line-height:1.6}\n    pre{\n      margin:0;padding:13px 14px;border-radius:10px;background:#080a0d;border:1px solid var(--line);\n      font-family:var(--mono);font-size:11.5px;color:#d6dde8;overflow-x:auto;line-height:1.55;\n    }\n\n    /* Alerts Form */\n    .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}\n    .field{display:flex;flex-direction:column;gap:6px}\n    .field.full{grid-column:1 / -1}\n    .field label{font-family:var(--mono);font-size:10px;letter-spacing:.11em;text-transform:uppercase;color:var(--muted)}\n    .check-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);margin-top:4px}\n    .status-msg{margin-top:12px;font-family:var(--mono);font-size:11.5px;min-height:18px}\n    .status-msg.ok{color:var(--mint)}\n    .status-msg.err{color:var(--red)}\n\n    /* Pricing cards */\n    .plan-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}\n    .plan-card{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;\n      display:flex;flex-direction:column;justify-content:space-between;gap:14px;\n    }\n    .plan-card.featured{border-color:rgba(52,245,166,.45);background:linear-gradient(180deg,rgba(52,245,166,.06),var(--panel))}\n    .price{font-family:var(--mono);font-size:32px;font-weight:800;color:var(--text)}\n    .price span{font-size:13px;font-weight:400;color:var(--muted)}\n    .plan-list{margin:0;padding-left:18px;color:#c3cbd6;font-size:13px;line-height:1.7}\n\n    /* Modal */\n    .modal-bg{\n      position:fixed;inset:0;z-index:100;background:rgba(4,6,8,.78);backdrop-filter:blur(8px);\n      display:grid;place-items:center;padding:18px;\n    }\n    .modal{\n      width:100%;max-width:560px;max-height:92vh;overflow-y:auto;\n      background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;\n    }\n    .modal-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}\n    .modal-head h2{margin:0;font-family:var(--serif);font-size:26px;font-weight:400}\n    .chain-tabs{display:flex;gap:8px;margin:12px 0}\n    .addr-box{\n      display:flex;align-items:center;justify-content:space-between;gap:10px;\n      padding:10px 12px;border-radius:9px;background:#080a0d;border:1px solid var(--line);\n      font-family:var(--mono);font-size:11.5px;word-break:break-all;\n    }\n\n    /* Footer */\n    footer{\n      margin-top:64px;border-top:1px solid var(--line-soft);padding:28px 0 42px;\n      color:var(--muted);font-size:12px;\n    }\n    .foot-in{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px}\n    .foot-links{display:flex;flex-wrap:wrap;gap:16px;font-family:var(--mono);font-size:11px}\n    .foot-links a{text-decoration:none;color:var(--muted);transition:color .15s}\n    .foot-links a:hover{color:var(--mint)}\n    .step-tag{display:inline-block;margin-right:6px;padding:2px 6px;border-radius:4px;background:rgba(46,230,166,.12);color:var(--mint);font-family:var(--mono);font-size:10px;font-weight:700;text-transform:uppercase}\n    .checkout-panel{margin:12px 0;padding:12px;border:1px solid rgba(46,230,166,.35);border-radius:10px;background:rgba(46,230,166,.05)}\n    .checkout-panel[hidden]{display:none}\n    .exact-amount-val{font-family:var(--mono);font-size:18px;font-weight:700;color:var(--mint)}\n\n    /* Responsive (Mobile 390px & Tablet) */\n    @media (max-width: 960px){\n      .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}\n      .two-col,.plan-grid,.form-grid{grid-template-columns:1fr}\n      .nav{display:none}\n    }\n    @media (max-width: 560px){\n      .wrap,.topbar-in{padding-left:14px;padding-right:14px}\n      .hero{padding:36px 0 22px}\n      .live-pill{display:none}\n      .stats-grid{grid-template-columns:1fr 1fr;gap:9px}\n      .stat-v{font-size:20px}\n      .input.search{width:100%}\n      .filters{width:100%}\n      .controls{padding:13px}\n    }\n  </style>\n</head>\n<body>\n  <header class=\"topbar\">\n    <div class=\"topbar-in\">\n      <a class=\"brand\" href=\"/\">\n        <span class=\"brand-mark\">A</span>\n        <span>CROSSARB</span>\n      </a>\n      <nav class=\"nav\" aria-label=\"Primary\">\n        <a href=\"#scanner\">Scanner</a>\n        <a href=\"#alerts\">Push Alerts</a>\n        <a href=\"#mcp\">MCP &amp; API</a>\n        <a href=\"#pricing\">Pro USDC</a>\n      </nav>\n      <div class=\"top-right\">\n        <span class=\"live-pill\"><span class=\"dot\"></span>LIVE FEED</span>\n        <span id=\"pro-chip\" class=\"pro-chip\">PRO ACTIVE</span>\n        <button id=\"signout-btn\" class=\"btn ghost sm\" data-action=\"signout\" hidden>Sign out</button>\n        <button class=\"btn primary sm\" data-action=\"open-pro\">Unlock Pro</button>\n      </div>\n    </div>\n  </header>\n\n  <main class=\"wrap\">\n    <section class=\"hero\">\n      <div class=\"eyebrow\">Polymarket &times; Kalshi &times; Limitless Base &middot; Live Cross-Venue Desk</div>\n      <h1>Spot <em>exact</em> cross-venue prediction arbs before fees eat the spread.</h1>\n      <p class=\"lede\">\n        <strong>CrossArb</strong> pairs identical Polymarket and Kalshi contracts using strict entity, date, and Fed/team/candidate bucket matching &mdash; never fuzzy noise. Every row calculates exact Dutch-book cost (<code>YES_ask + NO_ask</code>), Kalshi&rsquo;s dynamic taker fee (<code>ceil(0.07&middot;P&middot;(1-P))</code>), annualized APR, and &ge;2% probability divergences.\n      </p>\n      <div class=\"hero-actions\">\n        <a class=\"btn primary\" href=\"#scanner\">Explore Live Spreads</a>\n        <button class=\"btn ghost\" data-action=\"open-pro\">Activate Pro ($7/7d &middot; $19/30d USDC)</button>\n        <a class=\"btn ghost\" href=\"#mcp\">Free MCP Server</a>\n      </div>\n    </section>\n\n    <section class=\"stats-grid\" aria-label=\"Live summary metrics\">\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Matched Pairs</div>\n        <div id=\"st-matched\" class=\"stat-v\">&mdash;</div>\n        <div id=\"st-scanned\" class=\"stat-sub\">Scanning venues&hellip;</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Net Arbs (Post-Fee)</div>\n        <div id=\"st-net\" class=\"stat-v mint\">&mdash;</div>\n        <div id=\"st-best-net\" class=\"stat-sub\">Net cost &lt; $1.00</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Pure Arbs (&lt; $1)</div>\n        <div id=\"st-pure\" class=\"stat-v gold\">&mdash;</div>\n        <div id=\"st-best-gross\" class=\"stat-sub\">Gross cost &lt; $1.00</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Divergences (&ge; 2%)</div>\n        <div id=\"st-div\" class=\"stat-v azure\">&mdash;</div>\n        <div id=\"st-max-mid\" class=\"stat-sub\">Mid-price spread</div>\n      </div>\n      <div class=\"stat-card\">\n        <div class=\"stat-k\">Tier &amp; Refresh</div>\n        <div id=\"st-tier\" class=\"stat-v\">FREE</div>\n        <div id=\"st-updated\" class=\"stat-sub\">Top 10 preview</div>\n      </div>\n    </section>\n\n    <div class=\"venue-bar\">\n      <div class=\"venue-chips\">\n        <span id=\"vc-poly\" class=\"vchip\"><span class=\"vdot\"></span>Polymarket: &mdash;</span>\n        <span id=\"vc-kalshi\" class=\"vchip\"><span class=\"vdot\"></span>Kalshi: &mdash;</span>\n        <span id=\"vc-limitless\" class=\"vchip\"><span class=\"vdot\"></span>Limitless Base: &mdash;</span>\n      </div>\n      <div>Strict matcher threshold: <strong>&ge; 65% confidence</strong> &middot; Auto-refresh 45s</div>\n    </div>\n\n    <section id=\"scanner\" class=\"panel\" aria-label=\"Live arbitrage scanner\">\n      <div class=\"controls\">\n        <div class=\"tabs\" role=\"tablist\">\n          <button class=\"tab active\" data-tab=\"all\" role=\"tab\" aria-selected=\"true\">All Matched</button>\n          <button class=\"tab\" data-tab=\"arb\" role=\"tab\" aria-selected=\"false\">Pure Arbs &lt; $1</button>\n          <button class=\"tab\" data-tab=\"divergence\" role=\"tab\" aria-selected=\"false\">Divergences &ge; 2%</button>\n        </div>\n        <div class=\"filters\">\n          <input id=\"f-query\" class=\"input search\" type=\"search\" placeholder=\"Filter Fed, Rubio, NBA, 49ers…\">\n          <select id=\"f-cat\" class=\"select\" aria-label=\"Category filter\">\n            <option value=\"\">All Categories (Pro)</option>\n            <option value=\"macro\">Macro</option>\n            <option value=\"politics\">Politics</option>\n            <option value=\"sports\">Sports</option>\n            <option value=\"crypto\">Crypto</option>\n          </select>\n          <button class=\"btn ghost sm\" data-action=\"refresh\">Refresh</button>\n          <button id=\"csv-btn\" class=\"btn ghost sm\" data-action=\"download-csv\">CSV (Pro)</button>\n        </div>\n      </div>\n\n      <div class=\"table-wrap\">\n        <table>\n          <thead>\n            <tr>\n              <th>Market</th>\n              <th>Direction</th>\n              <th>Poly Ask</th>\n              <th>Kalshi Ask</th>\n              <th>Combined Cost</th>\n              <th>Gross / Net Edge</th>\n              <th>Confidence</th>\n              <th>Close</th>\n              <th>Direct Links</th>\n            </tr>\n          </thead>\n          <tbody id=\"spreads-body\">\n            <tr><td colspan=\"9\" class=\"empty-row\">Loading live Polymarket &amp; Kalshi orderbooks&hellip;</td></tr>\n          </tbody>\n        </table>\n      </div>\n\n      <div class=\"risk-note\">\n        <span><strong>Resolution-Rule Notice:</strong> Polymarket settles via UMA Optimistic Oracle; Kalshi settles via CFTC contract rules. Always confirm identical resolution dates &amp; sources before executing both legs.</span>\n        <span id=\"tier-banner\" class=\"mono\">Showing Free Top 10 &middot; <a href=\"#pricing\" style=\"color:var(--mint)\">Unlock 100 pairs &rarr;</a></span>\n      </div>\n    </section>\n\n    <section id=\"alerts\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Real-Time Discord &amp; Telegram Push Alerts</h2>\n          <p class=\"sec-sub\">Cron scanner runs every 3 minutes (<code>*/3 * * * *</code>) with 6-hour deduplication per pair.</p>\n        </div>\n      </div>\n      <div class=\"card\">\n        <div id=\"alerts-locked\">\n          <h3>Pro Push Alerts Desk</h3>\n          <p>Receive instant Discord Embed or Telegram alerts whenever a matched Polymarket &times; Kalshi pair crosses your gross edge or mid-spread threshold. Activate a $7/7d or $19/30d USDC pass to configure webhooks.</p>\n          <button class=\"btn primary\" data-action=\"open-pro\">Unlock Pro Alerts ($7 USDC)</button>\n        </div>\n        <form id=\"alerts-form\" hidden>\n          <div class=\"form-grid\">\n            <div class=\"field full\">\n              <label for=\"a-discord\">Discord Webhook URL</label>\n              <input id=\"a-discord\" class=\"input\" type=\"url\" placeholder=\"https://discord.com/api/webhooks/123456789/token\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-tg\">Telegram Chat ID or @channel</label>\n              <input id=\"a-tg\" class=\"input\" type=\"text\" placeholder=\"-1001234567890 or @my_desk\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-query\">Optional Keyword Filter</label>\n              <input id=\"a-query\" class=\"input\" type=\"text\" placeholder=\"e.g. Fed, NBA, recession\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-edge\">Min Gross Edge % (Arbs)</label>\n              <input id=\"a-edge\" class=\"input\" type=\"number\" step=\"0.1\" value=\"0.5\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-spread\">Min Mid Spread % (Divergences)</label>\n              <input id=\"a-spread\" class=\"input\" type=\"number\" step=\"0.1\" value=\"2.0\">\n            </div>\n            <div class=\"field\">\n              <label for=\"a-conf\">Min Match Confidence (65-100)</label>\n              <input id=\"a-conf\" class=\"input\" type=\"number\" min=\"65\" max=\"100\" value=\"80\">\n            </div>\n            <div class=\"field\" style=\"justify-content:flex-end\">\n              <label class=\"check-row\"><input id=\"a-only-arbs\" type=\"checkbox\"> Alert on Pure Arbs (&lt; $1) only</label>\n            </div>\n          </div>\n          <div class=\"hero-actions\" style=\"margin-top:18px\">\n            <button type=\"submit\" class=\"btn primary sm\">Save Alert Rule</button>\n            <button type=\"button\" class=\"btn ghost sm\" data-action=\"test-alert\">Send Test Alert</button>\n            <button type=\"button\" class=\"btn danger sm\" data-action=\"delete-alert\">Delete Rule</button>\n          </div>\n          <div id=\"alerts-status\" class=\"status-msg\"></div>\n        </form>\n      </div>\n    </section>\n\n    <section id=\"mcp\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Free Streamable HTTP MCP &amp; REST API</h2>\n          <p class=\"sec-sub\">Connect Claude Desktop, Cursor, Windsurf, or Codex directly to live Polymarket &times; Kalshi spreads.</p>\n        </div>\n      </div>\n      <div class=\"two-col\">\n        <div class=\"card\">\n          <h3>Streamable HTTP MCP (3 Tools)</h3>\n          <p><code>get_cross_venue_arbs</code> (free top 10), <code>search_matched_markets</code> (free keyword search), and <code>get_pro_cross_venue_arbs</code> (up to 100 pairs + filters).</p>\n<pre>{\n  \"mcpServers\": {\n    \"crossarb\": {\n      \"url\": \"https://arb.monis.dpdns.org/mcp\"\n    }\n  }\n}</pre>\n        </div>\n        <div class=\"card\">\n          <h3>Zero-Auth REST Quickstart</h3>\n          <p>Query live matched spreads or search by topic directly from any script or trading bot.</p>\n<pre>curl -sS \"https://arb.monis.dpdns.org/api/spreads?tab=arb\"\n\n# Pro API (up to 100 pairs, filters &amp; CSV):\ncurl -sS \"https://arb.monis.dpdns.org/api/pro/spreads?format=csv\" \\\n  -H \"Authorization: Bearer arb_...\"</pre>\n        </div>\n      </div>\n    </section>\n\n    <section id=\"pricing\" class=\"section\">\n      <div class=\"sec-head\">\n        <div>\n          <h2 class=\"sec-title\">Self-Serve Base &amp; Solana USDC Passes</h2>\n          <p class=\"sec-sub\">No account or recurring subscription required. On-chain USDC verification activates your Pro API key immediately.</p>\n        </div>\n      </div>\n      <div class=\"plan-grid\">\n        <div class=\"plan-card\">\n          <div>\n            <div class=\"eyebrow\" style=\"margin-bottom:8px\">7-Day Pass</div>\n            <div class=\"price\">$7 <span>USDC / 7 days</span></div>\n            <ul class=\"plan-list\" style=\"margin-top:14px\">\n              <li>Up to 100 live matched Polymarket &times; Kalshi pairs</li>\n              <li>Full category, edge, confidence &amp; spread filters + CSV export</li>\n              <li>Real-time Discord Webhook &amp; Telegram push alerts (every 3 min)</li>\n              <li>Pro MCP tool <code>get_pro_cross_venue_arbs</code></li>\n            </ul>\n          </div>\n          <button class=\"btn ghost\" data-action=\"open-pro\" data-plan-pick=\"pass7\">Activate 7-Day Pass ($7 USDC)</button>\n        </div>\n        <div class=\"plan-card featured\">\n          <div>\n            <div class=\"eyebrow\" style=\"margin-bottom:8px;color:var(--mint)\">Pro 30 &middot; Best Value</div>\n            <div class=\"price\">$19 <span>USDC / 30 days</span></div>\n            <ul class=\"plan-list\" style=\"margin-top:14px\">\n              <li>Everything in 7-Day Pass for a full 30-day trading cycle</li>\n              <li>Covers FOMC meetings, macro releases, sports &amp; election cycles</li>\n              <li>Stateless <code>arb_...</code> Bearer key with idempotent KV replay protection</li>\n              <li>Pay on Base or Solana USDC &mdash; instant self-service verification</li>\n            </ul>\n          </div>\n          <button class=\"btn primary\" data-action=\"open-pro\" data-plan-pick=\"pro30\">Activate Pro 30 ($19 USDC)</button>\n        </div>\n      </div>\n      <div class=\"card\" style=\"margin-top:16px\">\n        <h3>Automated Agent Billing (x402)</h3>\n        <p style=\"margin:0\">AI agents and scripts can discover per-call access at <a href=\"/.well-known/x402\"><code>GET /.well-known/x402</code></a> and fetch the full Pro dataset for <code>$0.01 USDC</code> per call via <a href=\"/api/x402/arbs\"><code>GET /api/x402/arbs</code></a> on Base or Solana — no account required.</p>\n      </div>\n      <div class=\"card\" id=\"agentroute-exec\" style=\"margin-top:16px\">\n        <h3>1-Click Cross-Chain Rebalance (AgentRoute)</h3>\n        <p style=\"margin:0 0 10px\">Move USDC between Base, Polygon (Polymarket), Arbitrum &amp; Solana with zero signup. Non-custodial unsigned tx, 0.25% transparent route fee.</p>\n        <div style=\"display:flex;flex-wrap:wrap;gap:8px\">\n          <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=polygon&amp;tokenIn=USDC&amp;amount=250&amp;src=crossarb\" target=\"_blank\" rel=\"noopener\">Bridge Base &rarr; Polygon USDC &rarr;</a>\n          <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=arbitrum&amp;toChain=base&amp;tokenIn=USDC&amp;amount=250&amp;src=crossarb\" target=\"_blank\" rel=\"noopener\">Bridge Arb &rarr; Base USDC &rarr;</a>\n          <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?chain=solana&amp;tokenIn=SOL&amp;tokenOut=USDC&amp;amount=1&amp;src=crossarb\" target=\"_blank\" rel=\"noopener\">Swap SOL &rarr; USDC &rarr;</a>\n        </div>\n      </div>\n    </section>\n  </main>\n\n  <footer>\n    <div class=\"wrap foot-in\">\n      <div class=\"mono\">CrossArb v1.0.0 &middot; Read-only cross-venue analytics, not financial advice.</div>\n      <div class=\"foot-links\">\n        <a href=\"https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb\" rel=\"noopener\">Glama MCP</a>\n        <a href=\"/.well-known/mcp.json\">MCP</a>\n        <a href=\"https://route.monis.dpdns.org\" rel=\"noopener\">AgentRoute</a>\n        <a href=\"https://sharp.monis.dpdns.org\" rel=\"noopener\">Sharp</a>\n        <a href=\"https://funding.monis.dpdns.org\" rel=\"noopener\">FundingRadar</a>\n        <a href=\"https://tools.monis.dpdns.org/polymarket-calc\" rel=\"noopener\">MoniTools</a>\n        <a href=\"/openapi.json\">OpenAPI</a>\n        <a href=\"/llms.txt\">llms.txt</a>\n        <a href=\"/server.json\">server.json</a>\n      </div>\n    </div>\n  </footer>\n\n  <div id=\"modal\" class=\"modal-bg\" hidden>\n    <div class=\"modal\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modal-title\">\n      <div class=\"modal-head\">\n        <h2 id=\"modal-title\">Activate CrossArb Pro</h2>\n        <button class=\"btn ghost sm\" data-action=\"close-modal\">Close</button>\n      </div>\n      <p style=\"margin:0 0 12px;color:var(--muted);font-size:13px;line-height:1.55\">\n        1. Generate your unique exact 6-decimal USDC checkout amount. 2. Send that exact amount on Base or Solana and paste the transaction hash below to mint your <code>arb_...</code> key.\n      </p>\n      <div class=\"chain-tabs\" style=\"margin-bottom:8px\">\n        <button class=\"tab\" data-plan=\"pass7\">7-Day Pass ($7)</button>\n        <button class=\"tab active\" data-plan=\"pro30\">Pro 30 ($19)</button>\n      </div>\n      <div class=\"chain-tabs\">\n        <button class=\"tab active\" data-chain=\"base\">Base USDC</button>\n        <button class=\"tab\" data-chain=\"solana\">Solana USDC</button>\n      </div>\n      <div class=\"field\" style=\"margin-bottom:10px\">\n        <label for=\"payer-input\"><span class=\"step-tag\">Step 1</span>Optional sender wallet (locks intent to your wallet)</label>\n        <input id=\"payer-input\" class=\"input\" type=\"text\" placeholder=\"Optional: 0x... (Base) or Solana pubkey\">\n      </div>\n      <div class=\"hero-actions\" style=\"margin:0 0 12px\">\n        <button id=\"checkout-btn\" class=\"btn primary sm\" data-action=\"checkout\">1. Generate Exact Checkout Amount</button>\n      </div>\n      <div id=\"checkout-panel\" class=\"checkout-panel\" hidden>\n        <div style=\"font-size:11px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.08em\">Send Exact 6-Decimal USDC Amount</div>\n        <div class=\"addr-box\" style=\"margin-bottom:6px\">\n          <span id=\"exact-amt-display\" class=\"exact-amount-val\">19.000000 USDC</span>\n          <button class=\"btn ghost sm\" data-action=\"copy-amount\">Copy Amount</button>\n        </div>\n        <div id=\"checkout-meta\" style=\"font-size:11px;color:var(--muted)\"></div>\n        <div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center\">\n          <button id=\"wallet-pay-btn\" class=\"btn primary sm\" type=\"button\" data-action=\"wallet-pay\" style=\"flex:1 1 auto\">Pay Exact USDC with Wallet (1-Click)</button>\n          <a id=\"wallet-deeplink\" class=\"btn ghost sm\" href=\"#\" rel=\"noopener\" style=\"text-decoration:none\">Mobile Wallet</a>\n        </div>\n      </div>\n      <div class=\"field\" style=\"margin-bottom:12px\">\n        <label id=\"pay-label\">Send Base USDC to</label>\n        <div class=\"addr-box\">\n          <span id=\"pay-addr\">0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C</span>\n          <button class=\"btn ghost sm\" data-action=\"copy-addr\">Copy</button>\n        </div>\n      </div>\n      <div class=\"field\" style=\"margin-bottom:12px\">\n        <label for=\"tx-input\"><span class=\"step-tag\">Step 2</span>Paste Exact-Amount Transaction Hash / Signature</label>\n        <input id=\"tx-input\" class=\"input\" type=\"text\" placeholder=\"0x... (Base) or base58 signature (Solana)\">\n      </div>\n      <div class=\"hero-actions\" style=\"margin-top:10px\">\n        <button id=\"activate-btn\" class=\"btn primary sm\" data-action=\"activate\">2. Verify On-Chain &amp; Activate</button>\n      </div>\n      <div id=\"activate-status\" class=\"status-msg\"></div>\n\n      <hr style=\"border:0;border-top:1px solid var(--line-soft);margin:18px 0\">\n      <div class=\"field\">\n        <label for=\"existing-key\">Already have an arb_... Pro key?</label>\n        <div style=\"display:flex;gap:8px\">\n          <input id=\"existing-key\" class=\"input\" style=\"flex:1\" type=\"text\" placeholder=\"arb_...\">\n          <button class=\"btn ghost sm\" data-action=\"use-key\">Apply Key</button>\n        </div>\n      </div>\n    </div>\n  </div>\n\n  <script>\n    (() => {\n      const $ = (s) => document.querySelector(s);\n      const $$ = (s) => [...document.querySelectorAll(s)];\n      const STORAGE_KEY = \"crossarb_pro_key_v1\";\n      const CHECKOUT_KEY = \"crossarb_checkout_v1\";\n      const PAY = {\n        base: {\n          label: \"Send Base USDC (0x8335…2913) to\",\n          addr: \"0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C\"\n        },\n        solana: {\n          label: \"Send Solana USDC (EPjF…TDt1v) to\",\n          addr: \"AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA\"\n        }\n      };\n\n      function readStoredCheckout() {\n        try {\n          const raw = localStorage.getItem(CHECKOUT_KEY);\n          if (!raw) return null;\n          const parsed = JSON.parse(raw);\n          if (!parsed || !parsed.checkoutToken || !parsed.expiresAtUnix) return null;\n          if (Math.floor(Date.now() / 1000) > Number(parsed.expiresAtUnix)) {\n            localStorage.removeItem(CHECKOUT_KEY);\n            return null;\n          }\n          return parsed;\n        } catch {\n          return null;\n        }\n      }\n\n      function saveStoredCheckout(checkout) {\n        try { localStorage.setItem(CHECKOUT_KEY, JSON.stringify(checkout)); } catch { /* ignore */ }\n      }\n\n      function clearStoredCheckout() {\n        try { localStorage.removeItem(CHECKOUT_KEY); } catch { /* ignore */ }\n      }\n\n      const state = {\n        key: localStorage.getItem(STORAGE_KEY) || \"\",\n        tab: \"all\",\n        chain: \"base\",\n        plan: \"pro30\",\n        checkout: readStoredCheckout(),\n        query: \"\",\n        category: \"\",\n        timer: null\n      };\n\n      function esc(str) {\n        return String(str ?? \"\")\n          .replace(/&/g, \"&amp;\")\n          .replace(/</g, \"&lt;\")\n          .replace(/>/g, \"&gt;\")\n          .replace(/\"/g, \"&quot;\");\n      }\n\n      function fmtPct(v, signed = false) {\n        const n = Number(v);\n        if (!Number.isFinite(n)) return \"—\";\n        return `${signed && n > 0 ? \"+\" : \"\"}${n.toFixed(2)}%`;\n      }\n\n      function fmtPrice(v) {\n        const n = Number(v);\n        if (!Number.isFinite(n)) return \"—\";\n        return `$${n.toFixed(3)}`;\n      }\n\n      function fmtDays(d) {\n        if (d === null || d === undefined || !Number.isFinite(Number(d))) return \"—\";\n        const n = Number(d);\n        return n >= 100 ? `${Math.round(n)}d` : `${n.toFixed(1)}d`;\n      }\n\n      function badgeFor(o) {\n        if (o.opportunityType === \"ARB_NET\") return '<span class=\"badge net\">NET ARB</span>';\n        if (o.opportunityType === \"ARB_GROSS\") return '<span class=\"badge gross\">GROSS ARB</span>';\n        if (o.opportunityType === \"DIVERGENCE\") return '<span class=\"badge div\">DIVERGENCE</span>';\n        return '<span class=\"badge track\">MATCHED</span>';\n      }\n\n      function renderRows(opps) {\n        const tbody = $(\"#spreads-body\");\n        if (!opps.length) {\n          tbody.innerHTML = '<tr><td colspan=\"9\" class=\"empty-row\">No matched markets fit this filter right now. Try \"All Matched\" or clear your search.</td></tr>';\n          return;\n        }\n        tbody.innerHTML = opps.map((o) => {\n          const grossCls = o.grossEdgePct > 0 ? (o.netEdgePct > 0 ? \"num-pos\" : \"num-warn\") : \"num-neg\";\n          const netCls = o.netEdgePct > 0 ? \"num-pos\" : \"num-neg\";\n          const apr = o.annualizedApr != null ? `${o.annualizedApr.toFixed(1)}% APR` : \"—\";\n          return `<tr>\n            <td>\n              <div class=\"mkt-title\">${esc(o.title)}</div>\n              <div class=\"mkt-meta\">\n                ${badgeFor(o)}\n                <span class=\"badge cat\">${esc(o.category)}</span>\n                <span>${esc(o.kalshi?.ticker || \"\")}</span>\n              </div>\n            </td>\n            <td class=\"dir-cell\">\n              <div>${esc(o.directionLabel)}</div>\n              <span class=\"sub-num\">Mid spread: <span class=\"${o.midSpreadPct >= 2 ? \"num-div\" : \"\"}\">${o.midSpreadPct.toFixed(2)}%</span></span>\n            </td>\n            <td class=\"mono\">\n              <strong>${fmtPrice(o.polyLegPrice)}</strong>\n              <span class=\"sub-num\">${esc(o.polyLegOutcome)} ask (mid ${fmtPrice(o.polymarket?.yesMid)})</span>\n            </td>\n            <td class=\"mono\">\n              <strong>${fmtPrice(o.kalshiLegPrice)}</strong>\n              <span class=\"sub-num\">${esc(o.kalshiLegOutcome)} ask (mid ${fmtPrice(o.kalshi?.yesMid)})</span>\n            </td>\n            <td class=\"mono\">\n              <strong class=\"${o.bestCost < 1 ? \"num-pos\" : \"\"}\">${fmtPrice(o.bestCost)}</strong>\n              <span class=\"sub-num\">Fee $${Number(o.estimatedFee || 0).toFixed(2)} &rarr; net ${fmtPrice(o.netCost)}</span>\n            </td>\n            <td class=\"mono\">\n              <span class=\"${grossCls}\">${fmtPct(o.grossEdgePct, true)}</span> / <span class=\"${netCls}\">${fmtPct(o.netEdgePct, true)}</span>\n              <span class=\"sub-num\">${esc(apr)}</span>\n            </td>\n            <td>\n              <span class=\"conf-pill\">${o.matchConfidence}%</span>\n              <span class=\"sub-num mono\">${esc(o.matchedBy)}</span>\n            </td>\n            <td class=\"mono\">${fmtDays(o.daysToClose)}</td>\n            <td>\n              <div class=\"links-cell\">\n                <a class=\"vlink\" href=\"${esc(o.polymarket?.url || \"#\")}\" target=\"_blank\" rel=\"noopener\">Poly &#8599;</a>\n                <a class=\"vlink\" href=\"${esc(o.kalshi?.url || \"#\")}\" target=\"_blank\" rel=\"noopener\">Kalshi &#8599;</a>\n              </div>\n            </td>\n          </tr>`;\n        }).join(\"\");\n      }\n\n      function syncAuthUi() {\n        const isPro = Boolean(state.key);\n        $(\"#pro-chip\").classList.toggle(\"on\", isPro);\n        $(\"#signout-btn\").hidden = !isPro;\n        $(\"#alerts-locked\").hidden = isPro;\n        $(\"#alerts-form\").hidden = !isPro;\n        $(\"#st-tier\").textContent = isPro ? \"PRO\" : \"FREE\";\n        $(\"#st-tier\").className = isPro ? \"stat-v mint\" : \"stat-v\";\n      }\n\n      async function load() {\n        const isPro = Boolean(state.key);\n        const params = new URLSearchParams();\n        if (state.tab !== \"all\") params.set(isPro ? \"type\" : \"tab\", state.tab);\n        if (state.query) params.set(\"query\", state.query);\n        if (isPro && state.category) params.set(\"category\", state.category);\n        const endpoint = isPro ? `/api/pro/spreads?${params}` : `/api/spreads?${params}`;\n        const headers = isPro ? { authorization: `Bearer ${state.key}` } : {};\n\n        try {\n          const res = await fetch(endpoint, { headers });\n          const data = await res.json();\n          if (!res.ok) {\n            if (isPro && res.status === 401) {\n              state.key = \"\";\n              localStorage.removeItem(STORAGE_KEY);\n              syncAuthUi();\n              return load();\n            }\n            throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          }\n          const st = data.stats || {};\n          $(\"#st-matched\").textContent = st.matchedPairs ?? 0;\n          $(\"#st-scanned\").textContent = `${st.polymarketMarkets ?? 0} Poly × ${st.kalshiMarkets ?? 0} Kalshi`;\n          $(\"#st-net\").textContent = st.netArbs ?? 0;\n          $(\"#st-best-net\").textContent = `Best net: ${fmtPct(st.bestNetEdgePct, true)}`;\n          $(\"#st-pure\").textContent = st.pureArbs ?? 0;\n          $(\"#st-best-gross\").textContent = `Best gross: ${fmtPct(st.bestGrossEdgePct, true)}`;\n          $(\"#st-div\").textContent = st.divergences ?? 0;\n          $(\"#st-max-mid\").textContent = `Max spread: ${Number(st.maxMidSpreadPct || 0).toFixed(2)}%`;\n          $(\"#st-updated\").textContent = `${data.count}/${st.matched ?? data.count} shown · ${data.elapsedMs ?? 0}ms`;\n\n          const src = data.sources || {};\n          $(\"#vc-poly\").innerHTML = `<span class=\"vdot\"></span>Polymarket: ${src.polymarket?.markets ?? 0}`;\n          $(\"#vc-kalshi\").innerHTML = `<span class=\"vdot\"></span>Kalshi: ${src.kalshi?.markets ?? 0}`;\n          const limOk = src.limitless?.ok;\n          $(\"#vc-limitless\").className = limOk ? \"vchip\" : \"vchip warn\";\n          $(\"#vc-limitless\").innerHTML = `<span class=\"vdot\"></span>Limitless Base: ${limOk ? (src.limitless.markets ?? 0) : \"standby\"}`;\n\n          $(\"#tier-banner\").innerHTML = isPro\n            ? `Pro active · showing ${data.count} of ${st.matched ?? data.count} matched pairs`\n            : `Showing Free Top ${data.count} of ${st.matchedPairs ?? data.count} matched · <a href=\"#pricing\" style=\"color:var(--mint)\">Unlock 100 pairs &rarr;</a>`;\n\n          renderRows(data.opportunities || []);\n        } catch (err) {\n          $(\"#spreads-body\").innerHTML = `<tr><td colspan=\"9\" class=\"empty-row\">Feed temporarily unavailable: ${esc(err.message)}</td></tr>`;\n        }\n      }\n\n      async function loadAlerts() {\n        if (!state.key) return;\n        try {\n          const res = await fetch(\"/api/pro/alerts\", { headers: { authorization: `Bearer ${state.key}` } });\n          const data = await res.json();\n          if (!res.ok || !data.alert) return;\n          const a = data.alert;\n          $(\"#a-discord\").value = a.discordWebhookUrl || \"\";\n          $(\"#a-tg\").value = a.telegramChatId || \"\";\n          $(\"#a-query\").value = a.query || \"\";\n          $(\"#a-edge\").value = a.minGrossEdgePct ?? 0.5;\n          $(\"#a-spread\").value = a.minMidSpreadPct ?? 2.0;\n          $(\"#a-conf\").value = a.minConfidence ?? 80;\n          $(\"#a-only-arbs\").checked = Boolean(a.onlyArbs);\n        } catch { /* ignore */ }\n      }\n\n      async function saveAlerts(e) {\n        e.preventDefault();\n        const msg = $(\"#alerts-status\");\n        msg.className = \"status-msg\";\n        msg.textContent = \"Saving alert configuration…\";\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\", authorization: `Bearer ${state.key}` },\n            body: JSON.stringify({\n              discordWebhookUrl: $(\"#a-discord\").value.trim() || null,\n              telegramChatId: $(\"#a-tg\").value.trim() || null,\n              query: $(\"#a-query\").value.trim(),\n              minGrossEdgePct: Number($(\"#a-edge\").value),\n              minMidSpreadPct: Number($(\"#a-spread\").value),\n              minConfidence: Number($(\"#a-conf\").value),\n              onlyArbs: $(\"#a-only-arbs\").checked,\n              enabled: true\n            })\n          });\n          const data = await res.json();\n          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Saved (${data.storage}). Cron checks every 3 minutes with 6h dedup.`;\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      async function testAlert() {\n        const msg = $(\"#alerts-status\");\n        msg.className = \"status-msg\";\n        msg.textContent = \"Sending test alert…\";\n        try {\n          const res = await fetch(\"/api/pro/alerts/test\", {\n            method: \"POST\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (!res.ok || !data.delivered) throw new Error(data?.error?.message || \"Test delivery failed\");\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Test alert delivered (HTTP ${data.httpStatus ?? 200}).`;\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      async function deleteAlert() {\n        const msg = $(\"#alerts-status\");\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"DELETE\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          if (!res.ok) throw new Error(`HTTP ${res.status}`);\n          $(\"#a-discord\").value = \"\";\n          $(\"#a-tg\").value = \"\";\n          msg.className = \"status-msg ok\";\n          msg.textContent = \"Alert rule deleted.\";\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        }\n      }\n\n      const BASE_USDC_CONTRACT = \"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\";\n      const SOLANA_USDC_MINT = \"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v\";\n      const EVM_USDC_CONFIG = {\n        base: {\n          chainId: \"0x2105\",\n          eip681ChainId: 8453,\n          chainName: \"Base\",\n          usdcContract: BASE_USDC_CONTRACT,\n          rpcUrls: [\"https://mainnet.base.org\"],\n          blockExplorerUrls: [\"https://basescan.org\"],\n          label: \"Send Base USDC (0x8335…2913) to\"\n        },\n        arbitrum: {\n          chainId: \"0xa4b1\",\n          eip681ChainId: 42161,\n          chainName: \"Arbitrum One\",\n          usdcContract: \"0xaf88d065e77c8cC2239327C5EDb3A432268e5831\",\n          rpcUrls: [\"https://arb1.arbitrum.io/rpc\"],\n          blockExplorerUrls: [\"https://arbiscan.io\"],\n          label: \"Send Arbitrum One USDC (0xaf88…5831) to\"\n        }\n      };\n      const CONFIGURED_RECEIVERS = {\n        base: PAY.base.addr,\n        arbitrum: PAY.base.addr,\n        solana: PAY.solana.addr\n      };\n      function encodeErc20Transfer(toAddr, amountMicros) {\n        const cleanTo = String(toAddr || \"\").replace(/^0x/i, \"\").toLowerCase().padStart(64, \"0\");\n        const amtHex = BigInt(amountMicros).toString(16).padStart(64, \"0\");\n        return \"0xa9059cbb\" + cleanTo + amtHex;\n      }\n      function buildWalletDeepLink(c) {\n        const receiver = c?.receiver || c?.receiverAddress || CONFIGURED_RECEIVERS[c?.chain] || \"\";\n        if (!c || !receiver) return \"#\";\n        const evm = EVM_USDC_CONFIG[c.chain];\n        if (evm && c.exactAmountMicros) {\n          return `ethereum:${c.usdcContract || evm.usdcContract}@${evm.eip681ChainId}/transfer?address=${encodeURIComponent(receiver)}&uint256=${encodeURIComponent(String(c.exactAmountMicros))}`;\n        }\n        if (c.chain === \"solana\" && c.exactAmountUsdc) {\n          return `solana:${encodeURIComponent(receiver)}?amount=${encodeURIComponent(String(c.exactAmountUsdc))}&spl-token=${SOLANA_USDC_MINT}&label=CrossArb%20Pro`;\n        }\n        return \"#\";\n      }\n\n      const SOLANA_TOKEN_PROGRAM = \"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\";\n      const SOLANA_PREP_ENDPOINT = \"https://monitor.monis.dpdns.org/api/solana/pay-prep\";\n      const B58_ALPHA = \"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz\";\n      const B58_IDX = {};\n      for (let i = 0; i < B58_ALPHA.length; i++) B58_IDX[B58_ALPHA[i]] = i;\n      function b58Decode(str, expectedLen) {\n        const bytes = [0];\n        for (let idx = 0; idx < str.length; idx++) {\n          const val = B58_IDX[str[idx]];\n          if (val === undefined) throw new Error(\"Invalid base58 address.\");\n          let carry = val;\n          for (let j = 0; j < bytes.length; j++) {\n            carry += bytes[j] * 58;\n            bytes[j] = carry & 255;\n            carry >>= 8;\n          }\n          while (carry > 0) { bytes.push(carry & 255); carry >>= 8; }\n        }\n        for (let idx = 0; idx < str.length && str[idx] === \"1\"; idx++) bytes.push(0);\n        bytes.reverse();\n        const out = new Uint8Array(bytes);\n        if (expectedLen && out.length !== expectedLen) {\n          if (out.length < expectedLen) {\n            const padded = new Uint8Array(expectedLen);\n            padded.set(out, expectedLen - out.length);\n            return padded;\n          }\n          throw new Error(\"Invalid Solana key length.\");\n        }\n        return out;\n      }\n      function b58Encode(bytes) {\n        const digits = [0];\n        for (let i = 0; i < bytes.length; i++) {\n          let carry = bytes[i];\n          for (let j = 0; j < digits.length; j++) {\n            carry += digits[j] << 8;\n            digits[j] = carry % 58;\n            carry = Math.floor(carry / 58);\n          }\n          while (carry > 0) { digits.push(carry % 58); carry = Math.floor(carry / 58); }\n        }\n        let out = \"\";\n        for (let i = 0; i < bytes.length && bytes[i] === 0; i++) out += \"1\";\n        for (let j = digits.length - 1; j >= 0; j--) out += B58_ALPHA[digits[j]];\n        return out;\n      }\n      function buildSolanaUsdcTx(payer, payerAta, receiverAta, blockhash, amountMicros) {\n        const amt = BigInt(amountMicros);\n        const data = new Uint8Array(10);\n        data[0] = 12;\n        for (let i = 0; i < 8; i++) data[1 + i] = Number((amt >> BigInt(i * 8)) & 255n);\n        data[9] = 6;\n        const keyList = [\n          { key: payer, writable: true, signer: true },\n          { key: payerAta, writable: true, signer: false },\n          { key: receiverAta, writable: true, signer: false },\n          { key: SOLANA_USDC_MINT, writable: false, signer: false },\n          { key: SOLANA_TOKEN_PROGRAM, writable: false, signer: false }\n        ];\n        const uniq = [];\n        const idxMap = {};\n        for (let i = 0; i < keyList.length; i++) {\n          const k = keyList[i];\n          if (idxMap[k.key] === undefined) { idxMap[k.key] = uniq.length; uniq.push(k); }\n        }\n        let numRoUnsigned = 0;\n        for (let i = 0; i < uniq.length; i++) if (!uniq[i].signer && !uniq[i].writable) numRoUnsigned++;\n        const parts = [\n          new Uint8Array([1]),\n          new Uint8Array(64),\n          new Uint8Array([1, 0, numRoUnsigned]),\n          new Uint8Array([uniq.length])\n        ];\n        for (let i = 0; i < uniq.length; i++) parts.push(b58Decode(uniq[i].key, 32));\n        parts.push(b58Decode(blockhash, 32));\n        parts.push(new Uint8Array([1]));\n        parts.push(new Uint8Array([idxMap[SOLANA_TOKEN_PROGRAM]]));\n        parts.push(new Uint8Array([4, idxMap[payerAta], idxMap[SOLANA_USDC_MINT], idxMap[receiverAta], idxMap[payer]]));\n        parts.push(new Uint8Array([10]));\n        parts.push(data);\n        let total = 0;\n        for (let i = 0; i < parts.length; i++) total += parts[i].length;\n        const tx = new Uint8Array(total);\n        let off = 0;\n        for (let i = 0; i < parts.length; i++) { tx.set(parts[i], off); off += parts[i].length; }\n        return tx;\n      }\n      function getSolanaProvider() {\n        if (window.phantom && window.phantom.solana && window.phantom.solana.isPhantom) return window.phantom.solana;\n        if (window.solflare && window.solflare.isSolflare) return window.solflare;\n        if (window.backpack && window.backpack.solana) return window.backpack.solana;\n        if (window.solana && (window.solana.isPhantom || typeof window.solana.connect === \"function\")) return window.solana;\n        return null;\n      }\n      async function sendSolanaUsdcCheckout(c, setStatus) {\n        const provider = getSolanaProvider();\n        if (!provider) {\n          setStatus(\"No injected Solana wallet detected (Phantom / Solflare / Backpack). Use Open in Mobile Wallet or send manually and paste the signature below.\", true);\n          return;\n        }\n        const btn = $(\"#wallet-pay-btn\");\n        btn.disabled = true;\n        setStatus(\"Connecting Solana wallet…\", false);\n        try {\n          const conn = await provider.connect();\n          const pk = (conn && conn.publicKey) || provider.publicKey;\n          const payer = pk && typeof pk.toString === \"function\" ? pk.toString() : String(pk || \"\");\n          if (!payer) throw new Error(\"No Solana wallet account selected.\");\n          setStatus(\"Preparing exact \" + c.exactAmountUsdc + \" SPL USDC transfer…\", false);\n          const prepRes = await fetch(SOLANA_PREP_ENDPOINT + \"?payer=\" + encodeURIComponent(payer));\n          const prep = await prepRes.json();\n          if (!prepRes.ok || !prep.ok) throw new Error(prep.message || \"Failed to prepare Solana transaction.\");\n          if (!prep.payerAta || BigInt(prep.payerBalanceMicros || \"0\") < BigInt(c.exactAmountMicros)) {\n            const haveUsdc = (Number(prep.payerBalanceMicros || \"0\") / 1e6).toFixed(6);\n            throw new Error(\"Insufficient Solana USDC balance (\" + haveUsdc + \" USDC found; need \" + c.exactAmountUsdc + \" USDC).\");\n          }\n          const txBytes = buildSolanaUsdcTx(payer, prep.payerAta, prep.receiverAta, prep.blockhash, c.exactAmountMicros);\n          const b58Tx = b58Encode(txBytes);\n          setStatus(\"Confirm the exact \" + c.exactAmountUsdc + \" USDC transfer in Phantom / Solflare…\", false);\n          let sendRes;\n          if (typeof provider.request === \"function\") {\n            sendRes = await provider.request({ method: \"signAndSendTransaction\", params: { message: b58Tx } });\n          } else if (typeof provider.signAndSendTransaction === \"function\") {\n            sendRes = await provider.signAndSendTransaction({ serialize: () => txBytes });\n          } else {\n            throw new Error(\"Connected Solana wallet does not support signAndSendTransaction.\");\n          }\n          const sig = typeof sendRes === \"string\" ? sendRes : String((sendRes && sendRes.signature) || \"\");\n          if (!sig) throw new Error(\"Solana transaction signature was not returned.\");\n          $(\"#tx-input\").value = sig;\n          if (c.externalHandoff || !c.checkoutToken) {\n            setStatus(\"Solana USDC transfer sent (\" + sig + \")! Copy this signature and paste it back into your IDE extension to activate Pro.\", false);\n            try { await navigator.clipboard.writeText(sig); } catch {}\n          } else {\n            setStatus(\"Solana transfer broadcast (\" + sig.slice(0, 14) + \"…). Waiting ~5s for confirmation to auto-activate…\", false);\n            await new Promise((r) => setTimeout(r, 5000));\n            await activate();\n          }\n        } catch (err) {\n          setStatus(err && err.message ? err.message : String(err), true);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n\n      async function payWithWallet() {\n        const c = state.checkout;\n        const msg = $(\"#activate-status\");\n        if (c && c.chain === \"solana\") {\n          return sendSolanaUsdcCheckout(c, (text, isErr) => { msg.className = isErr ? \"status-msg err\" : \"status-msg ok\"; msg.textContent = text; });\n        }\n        const evm = c ? EVM_USDC_CONFIG[c.chain] : null;\n        if (!c || !evm) return;\n        const eth = window.ethereum;\n        if (!eth || typeof eth.request !== \"function\") {\n          msg.className = \"status-msg err\";\n          msg.textContent = \"No injected EVM wallet found (MetaMask / Rabby / Coinbase Wallet). Use Mobile Wallet or send manually and paste the txHash below.\";\n          return;\n        }\n        const btn = $(\"#wallet-pay-btn\");\n        btn.disabled = true;\n        msg.className = \"status-msg\";\n        msg.textContent = `Connecting wallet and switching to ${evm.chainName}…`;\n        try {\n          const accounts = await eth.request({ method: \"eth_requestAccounts\" });\n          const from = accounts && accounts[0];\n          if (!from) throw new Error(\"No wallet account selected.\");\n          try {\n            await eth.request({ method: \"wallet_switchEthereumChain\", params: [{ chainId: evm.chainId }] });\n          } catch (swErr) {\n            if (swErr && (swErr.code === 4902 || String(swErr.message || \"\").includes(\"Unrecognized chain\"))) {\n              await eth.request({\n                method: \"wallet_addEthereumChain\",\n                params: [{ chainId: evm.chainId, chainName: evm.chainName, rpcUrls: evm.rpcUrls, blockExplorerUrls: evm.blockExplorerUrls, nativeCurrency: { name: \"Ether\", symbol: \"ETH\", decimals: 18 } }]\n              });\n            } else throw swErr;\n          }\n          const receiver = c.receiver || c.receiverAddress || CONFIGURED_RECEIVERS[c.chain];\n          const dataHex = encodeErc20Transfer(receiver, c.exactAmountMicros);\n          msg.textContent = `Confirm the exact ${c.exactAmountUsdc} USDC transfer in your wallet…`;\n          const txHash = await eth.request({\n            method: \"eth_sendTransaction\",\n            params: [{ from, to: c.usdcContract || evm.usdcContract, data: dataHex, value: \"0x0\" }]\n          });\n          if (!txHash) throw new Error(\"Transaction hash was not returned.\");\n          $(\"#tx-input\").value = txHash;\n          msg.textContent = c.externalHandoff\n            ? `Transfer broadcast (${txHash.slice(0, 12)}…). Waiting for confirmation…`\n            : `Transfer broadcast (${txHash.slice(0, 12)}…). Waiting for confirmation to auto-activate…`;\n          const deadline = Date.now() + 45000;\n          while (Date.now() < deadline) {\n            const receipt = await eth.request({ method: \"eth_getTransactionReceipt\", params: [txHash] });\n            if (receipt && receipt.blockNumber) {\n              if (receipt.status === \"0x0\") throw new Error(`USDC transfer reverted on ${evm.chainName}.`);\n              break;\n            }\n            await new Promise((r) => setTimeout(r, 2000));\n          }\n          if (c.externalHandoff || !c.checkoutToken) {\n            msg.className = \"status-msg ok\";\n            msg.textContent = `Transfer sent (${txHash})! Copy this txHash and paste it back into your IDE extension to activate Pro.`;\n          } else {\n            await activate();\n          }\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err?.message || String(err);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n      function renderCheckout() {\n        const panel = $(\"#checkout-panel\");\n        const c = state.checkout;\n        if (!c || Math.floor(Date.now() / 1000) > Number(c.expiresAtUnix || 0)) {\n          if (c) {\n            state.checkout = null;\n            clearStoredCheckout();\n          }\n          panel.hidden = true;\n          return;\n        }\n        panel.hidden = false;\n        $(\"#exact-amt-display\").textContent = `${c.exactAmountUsdc} USDC`;\n        const receiver = c.receiver || c.receiverAddress || CONFIGURED_RECEIVERS[c.chain] || \"\";\n        if (receiver) $(\"#pay-addr\").textContent = receiver;\n        if (EVM_USDC_CONFIG[c.chain]) $(\"#pay-label\").textContent = EVM_USDC_CONFIG[c.chain].label;\n        else if (PAY[c.chain]) $(\"#pay-label\").textContent = PAY[c.chain].label;\n        const minsLeft = Math.max(1, Math.ceil((Number(c.expiresAtUnix) - Math.floor(Date.now() / 1000)) / 60));\n        const payerInfo = c.payerAddress ? ` · payer ${c.payerAddress.slice(0, 8)}…` : \"\";\n        $(\"#checkout-meta\").textContent = c.externalHandoff\n          ? `Intent ${c.intentId} · ${c.chain} · ${c.plan} · Active IDE quote`\n          : `Intent ${c.intentId} · ${c.chain} · ${c.plan} · ~${minsLeft}m left${payerInfo}`;\n        const wBtn = $(\"#wallet-pay-btn\");\n        if (wBtn) {\n          const evm = EVM_USDC_CONFIG[c.chain];\n          const isSol = c.chain === \"solana\";\n          wBtn.hidden = !evm && !isSol;\n          if (evm) wBtn.textContent = `Pay ${c.exactAmountUsdc} USDC via Wallet (${evm.chainName})`;\n          else if (isSol) wBtn.textContent = `Pay ${c.exactAmountUsdc} USDC via Phantom / Solflare (Solana)`;\n        }\n        const dl = $(\"#wallet-deeplink\");\n        if (dl) {\n          const href = buildWalletDeepLink(c);\n          dl.href = href;\n          dl.hidden = href === \"#\";\n        }\n      }\n\n      function openModal(planPick = null) {\n        const active = state.checkout?.externalHandoff ? state.checkout : readStoredCheckout();\n        state.checkout = active;\n        if (planPick && (planPick === \"pass7\" || planPick === \"pro30\")) {\n          setPlan(planPick, true);\n        } else if (active) {\n          const uiPlan = active.plan === \"pass7\" || active.plan === \"7d\" ? \"pass7\" : \"pro30\";\n          setPlan(uiPlan, false);\n          if (active.chain === \"base\" || active.chain === \"solana\") setChain(active.chain, false);\n        }\n        renderCheckout();\n        $(\"#modal\").hidden = false;\n      }\n\n      function applyIdeCheckoutHandoff() {\n        try {\n          const qp = new URLSearchParams(window.location.search);\n          const qChain = (qp.get(\"payChain\") || \"\").trim().toLowerCase();\n          const rawMicros = (qp.get(\"payMicros\") || \"\").trim();\n          if (!qChain || !rawMicros) return;\n          if (qChain !== \"base\" && qChain !== \"arbitrum\" && qChain !== \"solana\") return;\n          if (!/^\\d+$/.test(rawMicros)) return;\n          const qMicros = Number(rawMicros);\n          if (!Number.isSafeInteger(qMicros) || qMicros <= 0 || qMicros > 1000000000000) return;\n          const expectedReceiver = CONFIGURED_RECEIVERS[qChain];\n          const qTo = (qp.get(\"payTo\") || \"\").trim();\n          if (qTo) {\n            const match = qChain === \"solana\"\n              ? qTo === expectedReceiver\n              : qTo.toLowerCase() === expectedReceiver.toLowerCase();\n            if (!match) return;\n          }\n          const rawAmount = (qp.get(\"payAmount\") || \"\").trim();\n          const derivedAmount = (qMicros / 1e6).toFixed(6);\n          const exactAmountUsdc = /^\\d+(?:\\.\\d{1,6})?$/.test(rawAmount) && Math.abs(Number(rawAmount) - qMicros / 1e6) < 1e-7\n            ? rawAmount\n            : derivedAmount;\n          const qPlan = (qp.get(\"payPlan\") || \"7d\").trim().slice(0, 32) || \"7d\";\n          const qIntent = (qp.get(\"payIntent\") || \"ide_handoff\").trim().slice(0, 64) || \"ide_handoff\";\n          const uiPlan = qPlan === \"pass7\" || qPlan === \"7d\" ? \"pass7\" : \"pro30\";\n          state.checkout = {\n            intentId: qIntent,\n            checkoutToken: \"\",\n            chain: qChain,\n            plan: qPlan,\n            receiver: expectedReceiver,\n            receiverAddress: expectedReceiver,\n            usdcContract: EVM_USDC_CONFIG[qChain]?.usdcContract || \"\",\n            exactAmountMicros: qMicros,\n            exactAmountUsdc,\n            expiresAt: \"Active IDE quote\",\n            expiresAtUnix: Math.floor(Date.now() / 1000) + 1800,\n            externalHandoff: true\n          };\n          setPlan(uiPlan, false);\n          if (qChain === \"base\" || qChain === \"solana\") setChain(qChain, false);\n          renderCheckout();\n          $(\"#modal\").hidden = false;\n          const msg = $(\"#activate-status\");\n          if (msg) {\n            msg.className = \"status-msg ok\";\n            msg.textContent = \"IDE quote loaded! Click 'Pay Exact USDC via Wallet' above, then paste the resulting txHash back into your IDE extension to activate.\";\n          }\n          setTimeout(() => $(\"#checkout-panel\")?.scrollIntoView({ behavior: \"smooth\", block: \"center\" }), 60);\n        } catch {\n          /* ignore malformed handoff params */\n        }\n      }\n\n      async function createCheckout() {\n        const msg = $(\"#activate-status\");\n        msg.className = \"status-msg\";\n        msg.textContent = \"Generating exact checkout amount…\";\n        $(\"#checkout-btn\").disabled = true;\n        try {\n          const payload = { chain: state.chain, plan: state.plan };\n          const payerAddress = ($(\"#payer-input\")?.value || \"\").trim();\n          if (payerAddress) payload.payerAddress = payerAddress;\n          const res = await fetch(\"/api/checkout\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify(payload)\n          });\n          const data = await res.json();\n          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          state.checkout = data;\n          saveStoredCheckout(data);\n          renderCheckout();\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Exact amount ready: send ${data.exactAmountUsdc} USDC on ${data.chain}, then paste the txHash below.`;\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        } finally {\n          $(\"#checkout-btn\").disabled = false;\n        }\n      }\n\n      async function activate() {\n        const msg = $(\"#activate-status\");\n        const txHash = $(\"#tx-input\").value.trim();\n        if (!state.checkout || !state.checkout.checkoutToken) {\n          msg.className = \"status-msg err\";\n          msg.textContent = \"Step 1 required: generate your exact checkout amount first.\";\n          return;\n        }\n        if (Math.floor(Date.now() / 1000) > Number(state.checkout.expiresAtUnix || 0)) {\n          state.checkout = null;\n          clearStoredCheckout();\n          renderCheckout();\n          msg.className = \"status-msg err\";\n          msg.textContent = \"Checkout intent expired. Generate a fresh exact amount in Step 1.\";\n          return;\n        }\n        if (!txHash) {\n          msg.className = \"status-msg err\";\n          msg.textContent = \"Paste your Base or Solana USDC transaction hash first.\";\n          return;\n        }\n        $(\"#activate-btn\").disabled = true;\n        msg.className = \"status-msg\";\n        msg.textContent = `Verifying exact ${state.checkout.exactAmountUsdc} USDC on ${state.checkout.chain}…`;\n        try {\n          const res = await fetch(\"/api/activate\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({\n              checkoutToken: state.checkout.checkoutToken,\n              chain: state.checkout.chain,\n              txHash\n            })\n          });\n          const data = await res.json();\n          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);\n          state.key = data.apiKey;\n          localStorage.setItem(STORAGE_KEY, data.apiKey);\n          state.checkout = null;\n          clearStoredCheckout();\n          renderCheckout();\n          syncAuthUi();\n          msg.className = \"status-msg ok\";\n          msg.textContent = `Activated ${data.plan}! Key saved locally (${data.apiKey.slice(0, 18)}…).`;\n          load();\n          loadAlerts();\n        } catch (err) {\n          msg.className = \"status-msg err\";\n          msg.textContent = err.message;\n        } finally {\n          $(\"#activate-btn\").disabled = false;\n        }\n      }\n\n      function setPlan(plan, resetCheckout = true) {\n        state.plan = plan === \"pass7\" ? \"pass7\" : \"pro30\";\n        $$(\"[data-plan]\").forEach((el) => el.classList.toggle(\"active\", el.dataset.plan === state.plan));\n        if (resetCheckout && state.checkout && state.checkout.plan !== state.plan) {\n          state.checkout = null;\n          clearStoredCheckout();\n          renderCheckout();\n        }\n      }\n\n      function setChain(chain, resetCheckout = true) {\n        state.chain = chain === \"solana\" ? \"solana\" : \"base\";\n        $$(\"[data-chain]\").forEach((el) => el.classList.toggle(\"active\", el.dataset.chain === state.chain));\n        $(\"#pay-label\").textContent = PAY[state.chain].label;\n        $(\"#pay-addr\").textContent = PAY[state.chain].addr;\n        if (resetCheckout && state.checkout && state.checkout.chain !== state.chain) {\n          state.checkout = null;\n          clearStoredCheckout();\n          renderCheckout();\n        }\n      }\n\n      async function downloadCsv() {\n        if (!state.key) {\n          $(\"#modal\").hidden = false;\n          return;\n        }\n        const params = new URLSearchParams({ format: \"csv\" });\n        if (state.tab !== \"all\") params.set(\"type\", state.tab);\n        if (state.query) params.set(\"query\", state.query);\n        if (state.category) params.set(\"category\", state.category);\n        const res = await fetch(`/api/pro/spreads?${params}`, {\n          headers: { authorization: `Bearer ${state.key}` }\n        });\n        if (!res.ok) return;\n        const blob = await res.blob();\n        const url = URL.createObjectURL(blob);\n        const a = document.createElement(\"a\");\n        a.href = url;\n        a.download = `crossarb-spreads-${new Date().toISOString().slice(0, 10)}.csv`;\n        a.click();\n        URL.revokeObjectURL(url);\n      }\n\n      document.addEventListener(\"click\", (e) => {\n        const t = e.target.closest(\"[data-action], [data-tab], [data-chain], [data-plan]\");\n        if (!t) return;\n        if (t.dataset.tab) {\n          state.tab = t.dataset.tab;\n          $$(\"[data-tab]\").forEach((b) => {\n            const on = b === t;\n            b.classList.toggle(\"active\", on);\n            b.setAttribute(\"aria-selected\", String(on));\n          });\n          load();\n          return;\n        }\n        if (t.dataset.plan) {\n          setPlan(t.dataset.plan);\n          return;\n        }\n        if (t.dataset.chain) {\n          setChain(t.dataset.chain);\n          return;\n        }\n        const act = t.dataset.action;\n        if (act === \"open-pro\") openModal(t.dataset.planPick || null);\n        else if (act === \"close-modal\") $(\"#modal\").hidden = true;\n        else if (act === \"refresh\") load();\n        else if (act === \"checkout\") createCheckout();\n        else if (act === \"wallet-pay\") payWithWallet();\n        else if (act === \"activate\") activate();\n        else if (act === \"download-csv\") downloadCsv();\n        else if (act === \"test-alert\") testAlert();\n        else if (act === \"delete-alert\") deleteAlert();\n        else if (act === \"copy-addr\") {\n          navigator.clipboard?.writeText(PAY[state.chain].addr).catch(() => {});\n        } else if (act === \"copy-amount\") {\n          if (state.checkout?.exactAmountUsdc) {\n            navigator.clipboard?.writeText(state.checkout.exactAmountUsdc).catch(() => {});\n          }\n        } else if (act === \"use-key\") {\n          const k = $(\"#existing-key\").value.trim();\n          if (k.startsWith(\"arb_\")) {\n            state.key = k;\n            localStorage.setItem(STORAGE_KEY, k);\n            syncAuthUi();\n            $(\"#modal\").hidden = true;\n            load();\n            loadAlerts();\n          }\n        } else if (act === \"signout\") {\n          state.key = \"\";\n          localStorage.removeItem(STORAGE_KEY);\n          syncAuthUi();\n          load();\n        }\n      });\n\n      let searchTimer = null;\n      $(\"#f-query\").addEventListener(\"input\", (e) => {\n        clearTimeout(searchTimer);\n        searchTimer = setTimeout(() => {\n          state.query = e.target.value.trim();\n          load();\n        }, 320);\n      });\n\n      $(\"#f-cat\").addEventListener(\"change\", (e) => {\n        if (!state.key && e.target.value) {\n          e.target.value = \"\";\n          $(\"#modal\").hidden = false;\n          return;\n        }\n        state.category = e.target.value;\n        load();\n      });\n\n      $(\"#alerts-form\").addEventListener(\"submit\", saveAlerts);\n      $(\"#modal\").addEventListener(\"click\", (e) => {\n        if (e.target === $(\"#modal\")) $(\"#modal\").hidden = true;\n      });\n      document.addEventListener(\"keydown\", (e) => {\n        if (e.key === \"Escape\" && !$(\"#modal\").hidden) $(\"#modal\").hidden = true;\n      });\n\n      syncAuthUi();\n      applyIdeCheckoutHandoff();\n      load();\n      if (state.key) loadAlerts();\n      state.timer = setInterval(() => {\n        if (document.visibilityState === \"visible\") load();\n      }, 45000);\n    })();\n  </script>\n</body>\n</html>\n";
 
 export async function fetch(request, env = {}, ctx = {}) {
   const url = new URL(request.url);
@@ -3376,7 +4746,10 @@ export async function fetch(request, env = {}, ctx = {}) {
           proSpreads: "/api/pro/spreads",
           proAlerts: "/api/pro/alerts",
           proAlertsTest: "POST /api/pro/alerts/test",
+          checkout: "POST /api/checkout",
           activate: "POST /api/activate",
+          x402Discovery: "/.well-known/x402",
+          x402Arbs: "GET /api/x402/arbs",
           mcp: "POST /mcp",
           openapi: "/openapi.json",
           llms: "/llms.txt",
@@ -3392,7 +4765,7 @@ export async function fetch(request, env = {}, ctx = {}) {
         service: SERVICE,
         version: VERSION,
         now: new Date().toISOString(),
-        signingSecret: Boolean(env.SIGNING_SECRET),
+        signingSecret: Boolean(getCheckoutSecret(env)),
         replayProtection: kvBound,
         storage: storageMode(env),
         alerts: {
@@ -3443,6 +4816,13 @@ export async function fetch(request, env = {}, ctx = {}) {
       return await handleTestProAlerts(request, env);
     }
 
+    if (path === "/api/checkout") {
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST to create a checkout intent.");
+      }
+      return await handleCheckout(request, env);
+    }
+
     if (path === "/api/activate") {
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST to activate a pass.");
@@ -3450,7 +4830,24 @@ export async function fetch(request, env = {}, ctx = {}) {
       return await handleActivate(request, env);
     }
 
+    if (path === "/.well-known/x402") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for x402 discovery.");
+      }
+      return await handleX402Discovery(request, env);
+    }
+
+    if (path === "/api/x402/arbs") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET or HEAD for the x402 arbitrage feed.");
+      }
+      return await handleX402Arbs(request, env);
+    }
+
     if (path === "/mcp") {
+      if (request.method === "DELETE") {
+        return new Response(null, { status: 204, headers: CORS });
+      }
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
       }
@@ -3461,10 +4858,60 @@ export async function fetch(request, env = {}, ctx = {}) {
       return jsonResponse(OPENAPI, 200, { "cache-control": "public, max-age=300" });
     }
     if (path === "/llms.txt") {
-      return textResponse(LLMS_TXT, "text/plain");
+      return textResponse(
+        LLMS_TXT +
+        "\n## Agent Discovery\n- Official MCP Registry: org.dpdns.monis/crossarb\n- npm stdio bridge: npx -y crossarb-mcp\n- A2A 0.3.0 Agent Card: https://arb.monis.dpdns.org/.well-known/agent-card.json\n- Execution Rail (0.25% swap/bridge): https://route.monis.dpdns.org/mcp\n",
+        "text/plain"
+      );
     }
     if (path === "/robots.txt") {
       return textResponse(ROBOTS_TXT, "text/plain");
+    }
+    if (path === "/.well-known/security.txt" || path === "/security.txt") {
+      return textResponse(
+        "Contact: https://github.com/adityawirawan002/crossarb/security\nPreferred-Languages: en\nCanonical: https://arb.monis.dpdns.org/.well-known/security.txt\nPolicy: https://arb.monis.dpdns.org/llms.txt\nExpires: 2027-12-31T23:59:59Z\n",
+        "text/plain"
+      );
+    }
+    if (path === "/.well-known/mcp.json") {
+      return jsonResponse({
+        name: "org.dpdns.monis/crossarb",
+        title: "CrossArb Polymarket vs Kalshi Arbitrage MCP",
+        transport: "streamable-http",
+        protocolVersion: "2025-03-26",
+        endpoint: "https://arb.monis.dpdns.org/mcp",
+        auth: "none",
+        registry: "https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Fcrossarb/versions/latest",
+        glama: "https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb",
+        executionRail: "https://route.monis.dpdns.org"
+      }, 200, { "cache-control": "public, max-age=300" });
+    }
+    if (path === "/.well-known/402index-verify.txt") {
+      return new Response("f86b039beeec2c500686d5d6dd389850f3aeaf2311ff969b639170fbce87d021", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300", "access-control-allow-origin": "*" }
+      });
+    }
+    if (path === "/.well-known/glama.json") {
+      return jsonResponse({ $schema: "https://glama.ai/mcp/schemas/connector.json", maintainers: ["adityawirawan002"] }, 200, { "cache-control": "public, max-age=3600" });
+    }
+    if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") {
+      return jsonResponse({
+        protocolVersion: "0.3.0",
+        name: "CrossArb",
+        description: "Real-time Polymarket vs Kalshi matched spread and net-of-fee arbitrage scanner with keyless Streamable HTTP MCP and x402 USDC access.",
+        url: "https://arb.monis.dpdns.org",
+        version: "1.0.1",
+        provider: { organization: "Moni", url: "https://monis.dpdns.org" },
+        documentationUrl: "https://arb.monis.dpdns.org/llms.txt",
+        capabilities: { streaming: false, pushNotifications: false, x402: true, mcp: true },
+        defaultInputModes: ["application/json", "text/plain"],
+        defaultOutputModes: ["application/json"],
+        endpoints: { mcp: "https://arb.monis.dpdns.org/mcp", x402: "https://arb.monis.dpdns.org/.well-known/x402" },
+        skills: [
+          { id: "cross-venue-spreads", name: "Polymarket vs Kalshi Spreads", description: "Compute net-of-taker-fee executable prediction market arbitrage edges." }
+        ]
+      }, 200, { "cache-control": "public, max-age=300" });
     }
     if (path === "/e4c9a17b3f5248d0a6e18c4b9d20f73a.txt") {
       return textResponse("e4c9a17b3f5248d0a6e18c4b9d20f73a", "text/plain");
