@@ -10,6 +10,7 @@
 
 [![Glama MCP](https://glama.ai/mcp/servers/adityawirawan002/crossarb/badge)](https://glama.ai/mcp/servers/adityawirawan002/crossarb)
 [![M8ven Trust](https://m8ven.ai/badge/mcp/adityawirawan002/crossarb)](https://m8ven.ai/mcp/adityawirawan002/crossarb?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/adityawirawan002-crossarb-vaqsym?v=445ebd0362d5ba8948a02a104e08185c)](https://m8ven.ai/mcp/adityawirawan002-crossarb-vaqsym?s=readme)
 
 Real-time **Polymarket vs Kalshi (+ Limitless Base)** cross-venue arbitrage & probability divergence scanner, Discord/Telegram push alert engine, and Streamable HTTP MCP server (`2025-03-26`). Zero runtime dependencies. Zero KYC. Zero Stripe.
 
