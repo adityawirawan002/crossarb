@@ -1897,3 +1897,94 @@ test("Programmatic SEO /compare/<slug> 10 verticals, sitemap (>=13 URLs), 404 no
   assert.ok(!badHtml.includes('<script>alert("xss")</script>'), "Raw XSS script tag leaked into 404 HTML");
   assert.ok(badHtml.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
 });
+
+test("Dynamic 1200x630 SVG OpenGraph cards (/og/default.svg & /og/compare/<slug>.svg) and OG/Twitter meta wiring", async () => {
+  const env = { PUBLIC_BASE_URL: "https://arb.monis.dpdns.org" };
+
+  // Default OG SVG GET + HEAD + 405
+  const defRes = await workerFetch(new Request("https://arb.monis.dpdns.org/og/default.svg"), env);
+  assert.equal(defRes.status, 200);
+  assert.equal(defRes.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assert.equal(defRes.headers.get("cache-control"), "public, max-age=300");
+  assert.equal(defRes.headers.get("content-security-policy"), "default-src 'none'");
+  const defSvg = await defRes.text();
+  assert.ok(defSvg.includes('width="1200" height="630" viewBox="0 0 1200 630"'));
+  assert.ok(defSvg.includes("CrossArb"));
+
+  const defHead = await workerFetch(new Request("https://arb.monis.dpdns.org/og/default.svg", { method: "HEAD" }), env);
+  assert.equal(defHead.status, 200);
+  assert.equal(defHead.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assert.equal(defHead.headers.get("content-security-policy"), "default-src 'none'");
+  assert.equal((await defHead.text()).length, 0);
+
+  const defPost = await workerFetch(new Request("https://arb.monis.dpdns.org/og/default.svg", { method: "POST" }), env);
+  assert.equal(defPost.status, 405);
+
+  // All 10 /og/compare/<slug>.svg routes
+  const slugs = [
+    "politics",
+    "elections",
+    "crypto",
+    "bitcoin",
+    "economics",
+    "fed-rates",
+    "tech-ai",
+    "geopolitics",
+    "finance",
+    "sports"
+  ];
+  for (const slug of slugs) {
+    const res = await workerFetch(new Request(`https://arb.monis.dpdns.org/og/compare/${slug}.svg`), env);
+    assert.equal(res.status, 200, `${slug} OG status`);
+    assert.equal(res.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(res.headers.get("content-security-policy"), "default-src 'none'");
+    const svg = await res.text();
+    assert.ok(svg.includes('width="1200" height="630" viewBox="0 0 1200 630"'));
+    assert.ok(svg.includes(`arb.monis.dpdns.org/compare/${slug}`));
+  }
+
+  const cmpHead = await workerFetch(
+    new Request("https://arb.monis.dpdns.org/og/compare/crypto.svg", { method: "HEAD" }),
+    env
+  );
+  assert.equal(cmpHead.status, 200);
+  assert.equal(cmpHead.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+  assert.equal((await cmpHead.text()).length, 0);
+
+  // Strict XSS escaping on arbitrary slug
+  const xss = encodeURIComponent(`<script>alert("xss")</script>`);
+  const xssRes = await workerFetch(new Request(`https://arb.monis.dpdns.org/og/compare/${xss}.svg`), env);
+  assert.equal(xssRes.status, 200);
+  assert.equal(xssRes.headers.get("content-security-policy"), "default-src 'none'");
+  const xssSvg = await xssRes.text();
+  assert.ok(!xssSvg.includes("<script>"), "Raw <script> leaked into compare OG SVG");
+  assert.ok(xssSvg.includes("&lt;script&gt;"));
+
+  // Meta tag wiring on /, /polymarket-vs-kalshi-arbitrage, and all 10 /compare/<slug>
+  const homeHtml = await (await workerFetch(new Request("https://arb.monis.dpdns.org/"), env)).text();
+  assert.ok(homeHtml.includes('<meta property="og:image" content="https://arb.monis.dpdns.org/og/default.svg">'));
+  assert.ok(homeHtml.includes('<meta property="og:image:width" content="1200">'));
+  assert.ok(homeHtml.includes('<meta property="og:image:height" content="630">'));
+  assert.ok(homeHtml.includes('<meta name="twitter:card" content="summary_large_image">'));
+  assert.ok(homeHtml.includes('<meta name="twitter:image" content="https://arb.monis.dpdns.org/og/default.svg">'));
+
+  const hubHtml = await (
+    await workerFetch(new Request("https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage"), env)
+  ).text();
+  assert.ok(hubHtml.includes('<meta property="og:image" content="https://arb.monis.dpdns.org/og/default.svg">'));
+  assert.ok(hubHtml.includes('<meta property="og:image:width" content="1200">'));
+  assert.ok(hubHtml.includes('<meta property="og:image:height" content="630">'));
+  assert.ok(hubHtml.includes('<meta name="twitter:card" content="summary_large_image">'));
+  assert.ok(hubHtml.includes('<meta name="twitter:image" content="https://arb.monis.dpdns.org/og/default.svg">'));
+
+  for (const slug of slugs) {
+    const pageHtml = await (await workerFetch(new Request(`https://arb.monis.dpdns.org/compare/${slug}`), env)).text();
+    const expectedImg = `https://arb.monis.dpdns.org/og/compare/${slug}.svg`;
+    assert.ok(pageHtml.includes(`<meta property="og:image" content="${expectedImg}">`), `${slug} missing og:image`);
+    assert.ok(pageHtml.includes('<meta property="og:image:width" content="1200">'), `${slug} missing og:image:width`);
+    assert.ok(pageHtml.includes('<meta property="og:image:height" content="630">'), `${slug} missing og:image:height`);
+    assert.ok(pageHtml.includes('<meta name="twitter:card" content="summary_large_image">'), `${slug} missing twitter:card`);
+    assert.ok(pageHtml.includes(`<meta name="twitter:image" content="${expectedImg}">`), `${slug} missing twitter:image`);
+  }
+});

@@ -104,6 +104,15 @@ const HTML_HEADERS = {
     "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 };
 
+const OG_SVG_HEADERS = {
+  "content-type": "image/svg+xml; charset=utf-8",
+  "cache-control": "public, max-age=300",
+  "content-security-policy": "default-src 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "cross-origin-opener-policy": "same-origin"
+};
+
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
 /* ------------------------------------------------------------------ */
@@ -5012,6 +5021,7 @@ footer{padding-top:16px;border-top:1px solid var(--line);display:flex;flex-wrap:
 function renderCompareVerticalPage(vertical, snapshot, baseUrl = BASE_URL) {
   const cleanBase = String(baseUrl || BASE_URL).replace(/\/+$/, "");
   const canonicalUrl = `${cleanBase}/compare/${vertical.slug}`;
+  const ogImageUrl = `${cleanBase}/og/compare/${encodeURIComponent(vertical.slug)}.svg`;
   const allOpps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities : [];
   const { rows, matchedCount, usedFallback } = filterOpportunitiesForVertical(allOpps, vertical);
   const stats = snapshot?.stats || {};
@@ -5083,6 +5093,13 @@ function renderCompareVerticalPage(vertical, snapshot, baseUrl = BASE_URL) {
   <meta property="og:description" content="${escHtml(vertical.description)}">
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escHtml(canonicalUrl)}">
+  <meta property="og:image" content="${escHtml(ogImageUrl)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="${escHtml(vertical.headline)} | CrossArb">
+  <meta name="twitter:description" content="${escHtml(vertical.description)}">
+  <meta name="twitter:image" content="${escHtml(ogImageUrl)}">
   <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
   <script type="application/ld+json">${webPageLd}</script>
   <script type="application/ld+json">${faqLd}</script>
@@ -5304,6 +5321,13 @@ function renderPolymarketKalshiSeoPage(snapshot, baseUrl = BASE_URL) {
   <meta property="og:description" content="Real-time matched Polymarket vs Kalshi markets ranked by net-of-fee Dutch-book arbitrage edge, mid-price divergence, and 1-click Sharp CLOB V2 trading.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escHtml(canonicalUrl)}">
+  <meta property="og:image" content="${escHtml(`${cleanBase}/og/default.svg`)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Polymarket vs Kalshi Arbitrage Scanner — Live Spreads | CrossArb">
+  <meta name="twitter:description" content="Real-time matched Polymarket vs Kalshi markets ranked by net-of-fee Dutch-book arbitrage edge, mid-price divergence, and 1-click Sharp CLOB V2 trading.">
+  <meta name="twitter:image" content="${escHtml(`${cleanBase}/og/default.svg`)}">
   <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
   <script type="application/ld+json">${ldJson}</script>
   <style>${SEO_COMMON_CSS}</style>
@@ -5400,6 +5424,208 @@ function renderPolymarketKalshiSeoPage(snapshot, baseUrl = BASE_URL) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Dynamic 1200x630 Pure-SSR OpenGraph SVG Cards                       */
+/* ------------------------------------------------------------------ */
+
+function sanitizeOgText(raw, maxLen = 40) {
+  return String(raw || "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function renderOgDefaultSvg() {
+  const title1 = escHtml("Polymarket vs Kalshi");
+  const title2Prefix = escHtml("Live ");
+  const title2Accent = escHtml("Arbitrage Scanner");
+  const subhead = escHtml("Strict Entity & Date Matching · Exact Dutch-Book Cost & Kalshi Taker Fee Math");
+  const badge = escHtml("POLYMARKET × KALSHI");
+  const domain = escHtml("arb.monis.dpdns.org");
+  const footRight = escHtml("REAL-TIME SPREADS · FREE MCP SERVER");
+  const m1Title = escHtml("VENUES MATCHED");
+  const m1Val = escHtml("3 Markets");
+  const m1Sub = escHtml("Polymarket · Kalshi · Limitless Base");
+  const m2Title = escHtml("KALSHI FEE MATH");
+  const m2Val = escHtml("0.07 × P(1−P)");
+  const m2Sub = escHtml("Exact ceil-cent net Dutch-book edge");
+  const m3Title = escHtml("COVERAGE");
+  const m3Val = escHtml("10 Verticals");
+  const m3Sub = escHtml("Politics · Crypto · Fed · Economics · Sports");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="CrossArb Polymarket vs Kalshi Arbitrage Scanner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07090b"/>
+      <stop offset="58%" stop-color="#0b1015"/>
+      <stop offset="100%" stop-color="#0d1714"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="84%" cy="16%" r="54%">
+      <stop offset="0%" stop-color="#34f5a6" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#34f5a6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="14%" cy="88%" r="44%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1f2732" stroke-width="1" opacity="0.55"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect width="1200" height="630" fill="url(#glow2)"/>
+  <rect x="36" y="36" width="1128" height="558" rx="22" fill="#0d1014" fill-opacity="0.92" stroke="#1f2732" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(76, 72)">
+    <rect width="54" height="54" rx="14" fill="#34f5a6"/>
+    <path d="M15 39L25 16h4l10 23h-6l-2-4.6h-8L21 39h-6zm9.8-9.2h4.4L27 24.4l-2.2 5.4z" fill="#07090b"/>
+    <text x="72" y="25" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="26" font-weight="800" letter-spacing="-0.02em">CrossArb</text>
+    <text x="72" y="47" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="0.12em">CROSS-VENUE PREDICTION ARBITRAGE</text>
+  </g>
+  <g transform="translate(848, 80)">
+    <rect width="276" height="38" rx="19" fill="#0e1b17" stroke="#34f5a6" stroke-opacity="0.55" stroke-width="1.5"/>
+    <circle cx="22" cy="19" r="5" fill="#34f5a6"/>
+    <text x="38" y="24" fill="#34f5a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" letter-spacing="0.08em">${badge}</text>
+  </g>
+
+  <!-- Hero -->
+  <text x="76" y="226" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="58" font-weight="800" letter-spacing="-0.03em">${title1}</text>
+  <text x="76" y="296" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="58" font-weight="800" letter-spacing="-0.03em">${title2Prefix}<tspan fill="#34f5a6">${title2Accent}</tspan></text>
+  <text x="76" y="348" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="22" font-weight="500">${subhead}</text>
+
+  <!-- Metric Cards -->
+  <g transform="translate(76, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m1Title}</text>
+    <text x="22" y="70" fill="#34f5a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m1Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m1Sub}</text>
+  </g>
+  <g transform="translate(432, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m2Title}</text>
+    <text x="22" y="70" fill="#f59e0b" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m2Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m2Sub}</text>
+  </g>
+  <g transform="translate(788, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m3Title}</text>
+    <text x="22" y="70" fill="#38bdf8" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m3Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m3Sub}</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="76" y1="538" x2="1124" y2="538" stroke="#1f2732" stroke-width="1"/>
+  <text x="76" y="568" fill="#34f5a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">${domain}</text>
+  <text x="1124" y="568" text-anchor="end" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" letter-spacing="0.06em">${footRight}</text>
+</svg>`;
+}
+
+export function renderOgCompareSvg(rawSlug) {
+  const cleaned = sanitizeOgText(rawSlug, 36);
+  const slugKey = cleaned.toLowerCase();
+  const vertical = COMPARE_VERTICAL_MAP[slugKey] || null;
+
+  const verticalName = vertical ? vertical.name : (cleaned || "Custom Market");
+  const displaySlug = vertical ? vertical.slug : (slugKey || "compare");
+  const descText = vertical
+    ? vertical.description.slice(0, 86)
+    : "Compare Polymarket vs Kalshi odds, Dutch-book cost, and net-of-fee arbitrage edge";
+  const categoryBadge = vertical
+    ? `VERTICAL · ${vertical.name.toUpperCase()}`
+    : "POLYMARKET × KALSHI COMPARE";
+  const accent =
+    slugKey === "crypto" || slugKey === "bitcoin"
+      ? "#38bdf8"
+      : slugKey === "fed-rates" || slugKey === "economics"
+        ? "#f59e0b"
+        : "#34f5a6";
+
+  const safeName = escHtml(verticalName);
+  const heroTitle1 = escHtml(`Polymarket vs Kalshi`);
+  const heroTitle2Prefix = escHtml(`${verticalName} `);
+  const heroTitle2Accent = escHtml("Arbitrage");
+  const subhead = escHtml(descText);
+  const badge = escHtml(categoryBadge);
+  const routePath = escHtml(`arb.monis.dpdns.org/compare/${displaySlug}`);
+  const footRight = escHtml("NET-OF-FEE DUTCH-BOOK · FREE MCP");
+  const card1Val = escHtml(verticalName);
+  const card1Sub = escHtml("Strict entity, date & bucket match");
+  const card2Val = escHtml("Poly × Kalshi");
+  const card2Sub = escHtml("YES ask + NO ask < $1.00 scanner");
+  const card3Val = escHtml("Kalshi Fee");
+  const card3Sub = escHtml("ceil(0.07 × P × (1 − P)) applied");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="Polymarket vs Kalshi ${safeName} Arbitrage — CrossArb">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07090b"/>
+      <stop offset="58%" stop-color="#0b1015"/>
+      <stop offset="100%" stop-color="#0d1715"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="84%" cy="18%" r="52%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1f2732" stroke-width="1" opacity="0.55"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect x="36" y="36" width="1128" height="558" rx="22" fill="#0d1014" fill-opacity="0.92" stroke="#1f2732" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(76, 72)">
+    <rect width="54" height="54" rx="14" fill="#34f5a6"/>
+    <path d="M15 39L25 16h4l10 23h-6l-2-4.6h-8L21 39h-6zm9.8-9.2h4.4L27 24.4l-2.2 5.4z" fill="#07090b"/>
+    <text x="72" y="25" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="26" font-weight="800" letter-spacing="-0.02em">CrossArb</text>
+    <text x="72" y="47" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="0.12em">LIVE VERTICAL SPREAD SHEET</text>
+  </g>
+  <g transform="translate(790, 80)">
+    <rect width="334" height="38" rx="19" fill="#12171e" stroke="${accent}" stroke-opacity="0.6" stroke-width="1.5"/>
+    <circle cx="22" cy="19" r="5" fill="${accent}"/>
+    <text x="38" y="24" fill="${accent}" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" letter-spacing="0.06em">${badge}</text>
+  </g>
+
+  <!-- Hero -->
+  <text x="76" y="226" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="56" font-weight="800" letter-spacing="-0.03em">${heroTitle1}</text>
+  <text x="76" y="296" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="56" font-weight="800" letter-spacing="-0.03em">${heroTitle2Prefix}<tspan fill="${accent}">${heroTitle2Accent}</tspan></text>
+  <text x="76" y="348" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="21" font-weight="500">${subhead}</text>
+
+  <!-- Metric Cards -->
+  <g transform="translate(76, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">MARKET VERTICAL</text>
+    <text x="22" y="70" fill="${accent}" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card1Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card1Sub}</text>
+  </g>
+  <g transform="translate(432, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">CROSS-VENUE PAIR</text>
+    <text x="22" y="70" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card2Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card2Sub}</text>
+  </g>
+  <g transform="translate(788, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">FEE ADJUSTMENT</text>
+    <text x="22" y="70" fill="#34f5a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card3Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card3Sub}</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="76" y1="538" x2="1124" y2="538" stroke="#1f2732" stroke-width="1"/>
+  <text x="76" y="568" fill="#34f5a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">${routePath}</text>
+  <text x="1124" y="568" text-anchor="end" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" letter-spacing="0.06em">${footRight}</text>
+</svg>`;
+}
+
+/* ------------------------------------------------------------------ */
 /* Router                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -5469,6 +5695,33 @@ export async function fetch(request, env = {}, ctx = {}) {
       return new Response(request.method === "HEAD" ? null : html, {
         status: 200,
         headers: HTML_HEADERS
+      });
+    }
+
+    if (path === "/og/default.svg") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for OpenGraph cards.");
+      }
+      return new Response(request.method === "HEAD" ? null : renderOgDefaultSvg(), {
+        status: 200,
+        headers: OG_SVG_HEADERS
+      });
+    }
+
+    const ogCompareMatch = path.match(/^\/og\/compare\/([^/]+)\.svg$/);
+    if (ogCompareMatch) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for OpenGraph cards.");
+      }
+      let rawSlug = ogCompareMatch[1];
+      try {
+        rawSlug = decodeURIComponent(ogCompareMatch[1]);
+      } catch {
+        rawSlug = ogCompareMatch[1];
+      }
+      return new Response(request.method === "HEAD" ? null : renderOgCompareSvg(rawSlug), {
+        status: 200,
+        headers: OG_SVG_HEADERS
       });
     }
 
