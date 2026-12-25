@@ -974,6 +974,9 @@ test("discovery routes, HTML dashboard backlinks, Pro CSV & MCP 3-tool suite + s
   const html = await htmlRes.text();
   assert.ok(html.includes("https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb"));
   assert.ok(html.includes("https://sharp.monis.dpdns.org"));
+  assert.ok(html.includes("https://sharp.monis.dpdns.org/"));
+  assert.ok(html.includes("Trade Poly Leg (Sharp CLOB V2)"));
+  assert.ok(html.includes("npx @moni73/sharp-poly-cli"));
   assert.ok(html.includes("https://funding.monis.dpdns.org"));
   assert.ok(html.includes("https://tools.monis.dpdns.org/polymarket-calc"));
   assert.ok(html.includes("All Matched") && html.includes("Pure Arbs") && html.includes("Divergences"));

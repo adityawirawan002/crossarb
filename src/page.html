@@ -203,13 +203,18 @@
       background:rgba(52,245,166,.10);border:1px solid rgba(52,245,166,.26);
       color:var(--mint);font-family:var(--mono);font-size:11px;font-weight:700;
     }
-    .links-cell{display:flex;gap:6px;white-space:nowrap}
+    .links-cell{display:flex;flex-wrap:wrap;gap:6px;white-space:nowrap}
     .vlink{
       display:inline-flex;align-items:center;gap:4px;padding:5px 9px;border-radius:7px;
       border:1px solid var(--line);background:var(--panel-2);text-decoration:none;
       font-family:var(--mono);font-size:10.5px;color:var(--text);transition:border-color .15s,color .15s;
     }
     .vlink:hover{border-color:var(--mint);color:var(--mint)}
+    .vlink.sharp{
+      border-color:rgba(52,245,166,.4);background:rgba(52,245,166,.10);
+      color:var(--mint);font-weight:700;
+    }
+    .vlink.sharp:hover{background:rgba(52,245,166,.18);border-color:var(--mint)}
     .empty-row{padding:36px 20px;text-align:center;color:var(--muted);font-family:var(--mono);font-size:12px}
 
     .risk-note{
@@ -550,10 +555,12 @@ curl -sS "https://arb.monis.dpdns.org/api/pro/spreads?format=csv" \
         <h3>1-Click Cross-Chain Rebalance (AgentRoute)</h3>
         <p style="margin:0 0 10px">Move USDC between Base, Polygon (Polymarket), Arbitrum &amp; Solana with zero signup. Non-custodial unsigned tx, 0.25% transparent route fee.</p>
         <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <a class="btn primary sm" href="https://sharp.monis.dpdns.org/?src=crossarb" target="_blank" rel="noopener">&#9889; Trade Poly Leg (Sharp CLOB V2) &rarr;</a>
           <a class="btn ghost sm" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=polygon&amp;tokenIn=USDC&amp;amount=250&amp;src=crossarb" target="_blank" rel="noopener">Bridge Base &rarr; Polygon USDC &rarr;</a>
           <a class="btn ghost sm" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=arbitrum&amp;toChain=base&amp;tokenIn=USDC&amp;amount=250&amp;src=crossarb" target="_blank" rel="noopener">Bridge Arb &rarr; Base USDC &rarr;</a>
           <a class="btn ghost sm" href="https://route.monis.dpdns.org/?chain=solana&amp;tokenIn=SOL&amp;tokenOut=USDC&amp;amount=1&amp;src=crossarb" target="_blank" rel="noopener">Swap SOL &rarr; USDC &rarr;</a>
         </div>
+        <p style="margin:10px 0 0;font-size:12px">Terminal &amp; Agent CLI for the Polymarket leg (non-custodial local EIP-712, transparent 15/5 bps builder fee): <code>npx @moni73/sharp-poly-cli</code></p>
       </div>
     </section>
   </main>
@@ -565,7 +572,8 @@ curl -sS "https://arb.monis.dpdns.org/api/pro/spreads?format=csv" \
         <a href="https://glama.ai/mcp/connectors/io.github.adityawirawan002/crossarb" rel="noopener">Glama MCP</a>
         <a href="/.well-known/mcp.json">MCP</a>
         <a href="https://route.monis.dpdns.org" rel="noopener">AgentRoute</a>
-        <a href="https://sharp.monis.dpdns.org" rel="noopener">Sharp</a>
+        <a href="https://sharp.monis.dpdns.org/" target="_blank" rel="noopener">&#9889; Sharp CLOB V2</a>
+        <a href="https://github.com/adityawirawan002/sharp-poly-cli" target="_blank" rel="noopener">npx @moni73/sharp-poly-cli</a>
         <a href="https://funding.monis.dpdns.org" rel="noopener">FundingRadar</a>
         <a href="https://tools.monis.dpdns.org/polymarket-calc" rel="noopener">MoniTools</a>
         <a href="/openapi.json">OpenAPI</a>
@@ -733,6 +741,9 @@ curl -sS "https://arb.monis.dpdns.org/api/pro/spreads?format=csv" \
           const grossCls = o.grossEdgePct > 0 ? (o.netEdgePct > 0 ? "num-pos" : "num-warn") : "num-neg";
           const netCls = o.netEdgePct > 0 ? "num-pos" : "num-neg";
           const apr = o.annualizedApr != null ? `${o.annualizedApr.toFixed(1)}% APR` : "—";
+          const sharpHref = o.polymarket?.slug
+            ? `https://sharp.monis.dpdns.org/?src=crossarb&slug=${encodeURIComponent(o.polymarket.slug)}`
+            : "https://sharp.monis.dpdns.org/?src=crossarb";
           return `<tr>
             <td>
               <div class="mkt-title">${esc(o.title)}</div>
@@ -769,6 +780,7 @@ curl -sS "https://arb.monis.dpdns.org/api/pro/spreads?format=csv" \
             <td class="mono">${fmtDays(o.daysToClose)}</td>
             <td>
               <div class="links-cell">
+                <a class="vlink sharp" href="${esc(sharpHref)}" target="_blank" rel="noopener" title="Non-custodial Polymarket CLOB V2 quick trade (15/5 bps builder) or CLI: npx @moni73/sharp-poly-cli">&#9889; Trade Poly Leg (Sharp CLOB V2)</a>
                 <a class="vlink" href="${esc(o.polymarket?.url || "#")}" target="_blank" rel="noopener">Poly &#8599;</a>
                 <a class="vlink" href="${esc(o.kalshi?.url || "#")}" target="_blank" rel="noopener">Kalshi &#8599;</a>
               </div>
