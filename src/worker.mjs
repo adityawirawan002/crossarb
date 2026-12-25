@@ -101,7 +101,7 @@ const HTML_HEADERS = {
   "referrer-policy": "strict-origin-when-cross-origin",
   "x-frame-options": "DENY",
   "content-security-policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 };
 
 /* ------------------------------------------------------------------ */
@@ -4694,6 +4694,16 @@ const SITEMAP_XML = [
   "    <changefreq>hourly</changefreq>",
   "    <priority>1.0</priority>",
   "  </url>",
+  "  <url>",
+  `    <loc>${BASE_URL}/polymarket-vs-kalshi-arbitrage</loc>`,
+  "    <changefreq>hourly</changefreq>",
+  "    <priority>0.9</priority>",
+  "  </url>",
+  "  <url>",
+  `    <loc>${BASE_URL}/llms.txt</loc>`,
+  "    <changefreq>weekly</changefreq>",
+  "    <priority>0.7</priority>",
+  "  </url>",
   "</urlset>",
   ""
 ].join("\n");
@@ -4712,6 +4722,266 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"
 <rect width="64" height="64" rx="14" fill="#34f5a6"/>
 <path d="M18 44L30 20h4l12 24h-7l-2.4-5.2h-9.2L25 44h-7zm11.6-10.4h4.8L32 28.2l-2.4 5.4z" fill="#07090b"/>
 </svg>`;
+
+const INLINE_FAVICON_DATA_URI =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2334f5a6'/%3E%3Cpath d='M18 44L30 20h4l12 24h-7l-2.4-5.2h-9.2L25 44h-7zm11.6-10.4h4.8L32 28.2l-2.4 5.4z' fill='%2307090b'/%3E%3C/svg%3E";
+
+export function escHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeJsonLd(obj) {
+  return JSON.stringify(obj).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
+function renderPolymarketKalshiSeoPage(snapshot, baseUrl = BASE_URL) {
+  const cleanBase = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const canonicalUrl = `${cleanBase}/polymarket-vs-kalshi-arbitrage`;
+  const opps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities.slice(0, 20) : [];
+  const stats = snapshot?.stats || {};
+  const matchedCount = Number(stats.matchedPairs || opps.length || 0);
+  const netArbs = Number(stats.netArbs || 0);
+  const pureArbs = Number(stats.pureArbs || 0);
+  const divergences = Number(stats.divergences || 0);
+  const updatedIso = snapshot?.generatedAt ? String(snapshot.generatedAt) : new Date().toISOString();
+
+  const ldJson = safeJsonLd({
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    name: "CrossArb — Polymarket vs Kalshi Arbitrage Scanner",
+    url: canonicalUrl,
+    applicationCategory: "FinanceApplication",
+    operatingSystem: "Web",
+    description:
+      "Live Polymarket vs Kalshi cross-venue prediction market arbitrage scanner with exact Dutch-book cost, Kalshi taker fee math, and 1-click Sharp CLOB V2 Polymarket leg routing.",
+    offers: {
+      "@type": "Offer",
+      price: "0",
+      priceCurrency: "USD"
+    },
+    softwareVersion: VERSION
+  });
+
+  const rowsHtml = opps.length
+    ? opps
+        .map((o) => {
+          const slug = String(o?.polymarket?.slug || "").trim();
+          const sharpHref = slug
+            ? `https://sharp.monis.dpdns.org/?slug=${encodeURIComponent(slug)}&src=crossarb-seo`
+            : "https://sharp.monis.dpdns.org/?src=crossarb-seo";
+          const polyUrl = String(o?.polymarket?.url || "https://polymarket.com/");
+          const kalshiUrl = String(o?.kalshi?.url || "https://kalshi.com/");
+          const badge = String(o?.opportunityType || "TRACKED");
+          const badgeClass =
+            badge === "ARB_NET"
+              ? "b-mint"
+              : badge === "ARB_GROSS"
+                ? "b-gold"
+                : badge === "DIVERGENCE"
+                  ? "b-azure"
+                  : "b-muted";
+          const netEdge = Number(o?.netEdgePct ?? 0);
+          const grossEdge = Number(o?.grossEdgePct ?? 0);
+          const midSpread = Number(o?.midSpreadPct ?? 0);
+          const bestCost = Number(o?.bestCost ?? 0);
+          const estFee = Number(o?.estimatedFee ?? 0);
+          const polyPrice = Number(o?.polyLegPrice ?? 0);
+          const kalshiPrice = Number(o?.kalshiLegPrice ?? 0);
+          const conf = Number(o?.matchConfidence ?? 0);
+          return `<tr>
+            <td>
+              <div class="mkt-title">${escHtml(o?.title || "Matched Market")}</div>
+              <div class="mkt-meta">
+                <span class="badge ${badgeClass}">${escHtml(badge)}</span>
+                <span>${escHtml(o?.category || "other")}</span>
+                <span>Match ${escHtml(conf)}% (${escHtml(o?.matchedBy || "rule")})</span>
+                ${o?.kalshi?.ticker ? `<span><code>${escHtml(o.kalshi.ticker)}</code></span>` : ""}
+              </div>
+            </td>
+            <td class="mono">
+              <div>${escHtml(o?.directionLabel || "")}</div>
+              <div class="sub">Poly ${escHtml(o?.polyLegOutcome || "")} $${escHtml(polyPrice.toFixed(3))} · Kalshi ${escHtml(o?.kalshiLegOutcome || "")} $${escHtml(kalshiPrice.toFixed(3))}</div>
+            </td>
+            <td class="mono num">
+              <div>$${escHtml(bestCost.toFixed(3))}</div>
+              <div class="sub">fee $${escHtml(estFee.toFixed(2))}</div>
+            </td>
+            <td class="mono num ${netEdge > 0 ? "mint" : grossEdge > 0 ? "gold" : ""}">
+              <div>${escHtml(netEdge >= 0 ? "+" : "")}${escHtml(netEdge.toFixed(2))}%</div>
+              <div class="sub">gross ${escHtml(grossEdge >= 0 ? "+" : "")}${escHtml(grossEdge.toFixed(2))}%</div>
+            </td>
+            <td class="mono num">${escHtml(midSpread.toFixed(2))}%</td>
+            <td>
+              <a class="cta-sm" href="${escHtml(sharpHref)}" target="_blank" rel="noopener">&#9889; Trade Poly Leg on Sharp CLOB V2</a>
+              <div class="sub-links">
+                <a href="${escHtml(polyUrl)}" target="_blank" rel="noopener">Polymarket</a> &middot;
+                <a href="${escHtml(kalshiUrl)}" target="_blank" rel="noopener">Kalshi</a>
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join("\n")
+    : `<tr><td colspan="6" class="empty">Live upstream markets are refreshing. Open the <a href="/">CrossArb Live Desk</a> or query <code>GET /api/spreads</code> for the latest Polymarket vs Kalshi snapshot.</td></tr>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Polymarket vs Kalshi Arbitrage Scanner — Live Cross-Venue Spreads &amp; Dutch-Book Math | CrossArb</title>
+  <meta name="description" content="Live Polymarket vs Kalshi prediction-market arbitrage spreads with exact Dutch-book cost, Kalshi taker fee math ceil_cent(0.07*P*(1-P)), and 1-click Sharp CLOB V2 execution.">
+  <meta name="theme-color" content="#07090b">
+  <link rel="canonical" href="${escHtml(canonicalUrl)}">
+  <meta property="og:title" content="Polymarket vs Kalshi Arbitrage Scanner — Live Spreads | CrossArb">
+  <meta property="og:description" content="Real-time matched Polymarket vs Kalshi markets ranked by net-of-fee Dutch-book arbitrage edge, mid-price divergence, and 1-click Sharp CLOB V2 trading.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${escHtml(canonicalUrl)}">
+  <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
+  <script type="application/ld+json">${ldJson}</script>
+  <style>
+    :root{--bg:#07090b;--panel:#0d1014;--panel2:#12161c;--line:#21262e;--text:#eef1f4;--muted:#949ca8;--mint:#34f5a6;--gold:#fbbf24;--azure:#60a5fa;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:radial-gradient(960px 460px at 8% -10%,rgba(52,245,166,.10),transparent 60%),var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}
+    a{color:var(--mint);text-decoration:none}
+    a:hover{text-decoration:underline}
+    .wrap{max-width:1180px;margin:0 auto;padding:24px 18px 48px}
+    header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:18px;border-bottom:1px solid var(--line)}
+    .brand{font-weight:700;font-size:18px;letter-spacing:-.01em;color:var(--text)}
+    .brand span{color:var(--mint)}
+    nav{display:flex;flex-wrap:wrap;gap:14px;font-size:13px}
+    nav a{color:var(--muted)}
+    nav a:hover{color:var(--text)}
+    .hero{margin:24px 0 20px;padding:22px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+    h1{margin:0 0 10px;font-size:28px;line-height:1.2;letter-spacing:-.02em}
+    .lead{margin:0 0 16px;color:var(--muted);max-width:860px;font-size:15px}
+    .cta-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+    .btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border-radius:8px;font-size:13px;font-weight:600;border:1px solid var(--line);background:var(--panel2);color:var(--text)}
+    .btn.primary{background:var(--mint);color:#07090b;border-color:var(--mint)}
+    .btn:hover{text-decoration:none;filter:brightness(1.06)}
+    .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;margin:18px 0 22px}
+    .kpi{padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+    .kpi-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+    .kpi-val{font-family:var(--mono);font-size:22px;font-weight:700;margin-top:4px}
+    .mint{color:var(--mint)}.gold{color:var(--gold)}.azure{color:var(--azure)}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:22px}
+    .card-hd{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--line)}
+    .card-hd h2{margin:0;font-size:16px}
+    .tbl-wrap{overflow-x:auto}
+    table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+    th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--panel2)}
+    .num{text-align:right;white-space:nowrap}
+    .mono{font-family:var(--mono)}
+    .mkt-title{font-weight:600;color:var(--text);margin-bottom:4px}
+    .mkt-meta{display:flex;flex-wrap:wrap;gap:8px;font-size:11px;color:var(--muted)}
+    .sub{font-size:11px;color:var(--muted);margin-top:3px}
+    .badge{display:inline-block;padding:1px 6px;border-radius:999px;font-family:var(--mono);font-size:10px;font-weight:700}
+    .b-mint{background:rgba(52,245,166,.15);color:var(--mint)}
+    .b-gold{background:rgba(251,191,36,.15);color:var(--gold)}
+    .b-azure{background:rgba(96,165,250,.15);color:var(--azure)}
+    .b-muted{background:rgba(148,156,168,.15);color:var(--muted)}
+    .cta-sm{display:inline-block;padding:6px 10px;border-radius:7px;background:rgba(52,245,166,.14);border:1px solid rgba(52,245,166,.4);color:var(--mint);font-size:12px;font-weight:600;white-space:nowrap}
+    .cta-sm:hover{background:var(--mint);color:#07090b;text-decoration:none}
+    .sub-links{margin-top:5px;font-size:11px;color:var(--muted)}
+    .sub-links a{color:var(--muted)}
+    .empty{text-align:center;padding:24px;color:var(--muted)}
+    .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-bottom:22px}
+    .box{padding:18px;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+    .box h2{margin:0 0 8px;font-size:16px}
+    .box p,.box li{color:var(--muted);font-size:13px}
+    pre{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-family:var(--mono);font-size:12px;color:var(--mint);overflow-x:auto}
+    footer{padding-top:16px;border-top:1px solid var(--line);display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;font-size:12px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a class="brand" href="/">Cross<span>Arb</span> &middot; Polymarket vs Kalshi</a>
+      <nav>
+        <a href="/">Live Interactive Desk</a>
+        <a href="https://sharp.monis.dpdns.org/?src=crossarb-seo" target="_blank" rel="noopener">Sharp CLOB V2</a>
+        <a href="https://adityawirawan002.github.io/sharp-poly-cli/" target="_blank" rel="noopener">Sharp Poly CLI</a>
+        <a href="/llms.txt">llms.txt</a>
+        <a href="/openapi.json">OpenAPI</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Polymarket vs Kalshi Arbitrage &amp; Live Cross-Venue Spreads</h1>
+      <p class="lead">Server-rendered snapshot of strictly matched Polymarket and Kalshi binary contracts ranked by net-of-fee Dutch-book edge, gross spread, and mid-price divergence. Exact Kalshi taker fee <code>ceil_cent(0.07 &times; P &times; (1 &minus; P))</code> is baked into every row.</p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://sharp.monis.dpdns.org/?src=crossarb-seo" target="_blank" rel="noopener">&#9889; Trade Poly Leg on Sharp CLOB V2</a>
+        <a class="btn" href="/">Open Full Interactive Scanner &rarr;</a>
+        <a class="btn" href="https://adityawirawan002.github.io/sharp-poly-cli/" target="_blank" rel="noopener">CLI Docs (sharp-poly-cli)</a>
+      </div>
+    </section>
+
+    <section class="kpis">
+      <div class="kpi"><div class="kpi-lbl">Matched Markets</div><div class="kpi-val">${escHtml(matchedCount)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Net-Positive Arbs</div><div class="kpi-val mint">${escHtml(netArbs)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Gross Pure Arbs</div><div class="kpi-val gold">${escHtml(pureArbs)}</div></div>
+      <div class="kpi"><div class="kpi-lbl">Mid Divergences (&ge;2%)</div><div class="kpi-val azure">${escHtml(divergences)}</div></div>
+    </section>
+
+    <section class="card">
+      <div class="card-hd">
+        <h2>Top Live Matched Polymarket vs Kalshi Spreads</h2>
+        <span class="sub mono">Snapshot UTC: ${escHtml(updatedIso)}</span>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Matched Contract</th>
+              <th>Optimal Cross-Venue Legs</th>
+              <th class="num">Dutch Cost / Fee</th>
+              <th class="num">Net / Gross Edge</th>
+              <th class="num">Mid Spread</th>
+              <th>Execute Polymarket Leg</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid2">
+      <div class="box">
+        <h2>Automate the Polymarket Leg from Terminal or AI Agents</h2>
+        <p>Run non-custodial local EIP-712 Polymarket CLOB V2 quotes and orders directly from your terminal or agent runtime with transparent 15/5 bps builder routing:</p>
+        <pre>npx @moni73/sharp-poly-cli</pre>
+        <p><a href="https://adityawirawan002.github.io/sharp-poly-cli/" target="_blank" rel="noopener">Read Sharp Poly CLI documentation &rarr;</a> &middot; <a href="https://sharp.monis.dpdns.org/?src=crossarb-seo" target="_blank" rel="noopener">Launch Sharp Web Desk &rarr;</a></p>
+      </div>
+      <div class="box">
+        <h2>Exact Dutch-Book &amp; Resolution Risk Methodology</h2>
+        <ul>
+          <li><strong>Dutch-Book Cost:</strong> compares <code>Poly YES Ask + Kalshi NO Ask</code> vs <code>Kalshi YES Ask + Poly NO Ask</code>.</li>
+          <li><strong>Kalshi Taker Fee:</strong> applies <code>ceil(0.07 &times; P &times; (1 &minus; P) &times; 100) / 100</code> on the Kalshi leg to separate gross from net-positive arbitrage.</li>
+          <li><strong>Oracle Verification:</strong> Polymarket settles via UMA Optimistic Oracle while Kalshi settles under CFTC rulebooks&mdash;always confirm identical settlement terms before sizing.</li>
+        </ul>
+      </div>
+    </section>
+
+    <footer>
+      <div>CrossArb v${escHtml(VERSION)} &middot; Read-only cross-venue analytics, not financial advice.</div>
+      <div>
+        <a href="/">Dashboard</a> &middot;
+        <a href="/llms.txt">llms.txt</a> &middot;
+        <a href="/sitemap.xml">sitemap.xml</a> &middot;
+        <a href="/robots.txt">robots.txt</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>`;
+}
 
 /* ------------------------------------------------------------------ */
 /* Router                                                              */
@@ -4733,6 +5003,24 @@ export async function fetch(request, env = {}, ctx = {}) {
         return errorResponse(405, "method_not_allowed", "Use GET for the dashboard.");
       }
       return new Response(PAGE_HTML, { status: 200, headers: HTML_HEADERS });
+    }
+
+    if (path === "/polymarket-vs-kalshi-arbitrage") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for this page.");
+      }
+      let snapshot = null;
+      try {
+        snapshot = await getSnapshot(env);
+      } catch {
+        snapshot = null;
+      }
+      const baseUrl = (env?.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+      const html = renderPolymarketKalshiSeoPage(snapshot, baseUrl);
+      return new Response(request.method === "HEAD" ? null : html, {
+        status: 200,
+        headers: HTML_HEADERS
+      });
     }
 
     if (path === "/api" || path === "/api/") {
@@ -4922,7 +5210,7 @@ export async function fetch(request, env = {}, ctx = {}) {
     if (path === "/server.json") {
       return jsonResponse(SERVER_JSON, 200, { "cache-control": "public, max-age=300" });
     }
-    if (path === "/favicon.svg") {
+    if (path === "/favicon.svg" || path === "/favicon.ico") {
       return new Response(FAVICON_SVG, {
         status: 200,
         headers: {

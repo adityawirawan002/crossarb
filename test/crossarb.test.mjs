@@ -14,6 +14,7 @@ import worker, {
   computeOpportunity,
   scorePairMatch,
   normalizePersonName,
+  escHtml,
   __resetMemoryStore,
   __resetSnapshotCache,
   resetX402FeePayerCache
@@ -1663,4 +1664,119 @@ test("recession matcher blocks compound and negated political-recession markets"
   const cleanMatch = scorePairMatch(polyClean, kalshiRec);
   assert.ok(cleanMatch);
   assert.equal(cleanMatch.matchedBy, "exact_macro_recession");
+});
+
+test("programmatic SEO landing page, robots.txt, sitemap.xml, canonical/JSON-LD, favicon.ico, and Cloudflare Analytics CSP", async () => {
+  __resetSnapshotCache();
+  const env = { SIGNING_SECRET: TEST_SECRET };
+
+  // Strict escHtml check
+  assert.equal(
+    escHtml(`<script>alert("x" & 'y')</script>`),
+    "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+  );
+
+  // Root page CSP, canonical, inline SVG favicon, and SoftwareApplication JSON-LD
+  const rootRes = await workerFetch(new Request("https://arb.monis.dpdns.org/"), env);
+  assert.equal(rootRes.status, 200);
+  const rootCsp = rootRes.headers.get("content-security-policy") || "";
+  assert.match(rootCsp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+  assert.match(rootCsp, /connect-src[^;]*https:\/\/cloudflareinsights\.com/);
+  const rootHtml = await rootRes.text();
+  assert.ok(rootHtml.includes('<link rel="canonical" href="https://arb.monis.dpdns.org/">'));
+  assert.ok(rootHtml.includes('"@type": "SoftwareApplication"'));
+  assert.ok(rootHtml.includes('href="data:image/svg+xml,'));
+
+  // /favicon.ico returns 200 SVG (zero 404s)
+  const favIcoRes = await workerFetch(new Request("https://arb.monis.dpdns.org/favicon.ico"), env);
+  assert.equal(favIcoRes.status, 200);
+  assert.match(favIcoRes.headers.get("content-type") || "", /image\/svg\+xml/);
+
+  // /robots.txt
+  const robotsRes = await workerFetch(new Request("https://arb.monis.dpdns.org/robots.txt"), env);
+  assert.equal(robotsRes.status, 200);
+  const robotsTxt = await robotsRes.text();
+  assert.ok(robotsTxt.includes("User-agent: *"));
+  assert.ok(robotsTxt.includes("Sitemap: https://arb.monis.dpdns.org/sitemap.xml"));
+
+  // /sitemap.xml
+  const sitemapRes = await workerFetch(new Request("https://arb.monis.dpdns.org/sitemap.xml"), env);
+  assert.equal(sitemapRes.status, 200);
+  assert.match(sitemapRes.headers.get("content-type") || "", /application\/xml/);
+  const sitemapXml = await sitemapRes.text();
+  assert.ok(sitemapXml.includes('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.ok(sitemapXml.includes("<loc>https://arb.monis.dpdns.org/</loc>"));
+  assert.ok(sitemapXml.includes("<loc>https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage</loc>"));
+  assert.ok(sitemapXml.includes("<loc>https://arb.monis.dpdns.org/llms.txt</loc>"));
+
+  // /polymarket-vs-kalshi-arbitrage with mocked live spreads + XSS injection attempt
+  await withMockFetch(async (url) => {
+    const u = String(url);
+    if (u.startsWith("https://gamma-api.polymarket.com/markets")) {
+      return new Response(JSON.stringify([{
+        conditionId: "0xfedseo27",
+        slug: "fed-apr-2027-seo-cut",
+        question: "Will the Fed decrease interest rates by 25 bps after the April 2027 meeting?",
+        groupItemTitle: "25 bps decrease",
+        outcomes: '["Yes", "No"]',
+        outcomePrices: '["0.10", "0.90"]',
+        bestBid: 0.09,
+        bestAsk: 0.10,
+        volume24hr: 210000,
+        liquidity: 95000,
+        endDate: "2027-04-28T04:59:00Z",
+        active: true,
+        closed: false
+      }]));
+    }
+    if (u.startsWith("https://gamma-api.polymarket.com/public-search")) {
+      return new Response(JSON.stringify({ events: [] }));
+    }
+    if (u.includes("series_ticker=KXFEDDECISION")) {
+      return new Response(JSON.stringify({
+        markets: [{
+          ticker: "KXFEDDECISION-27APR-C25",
+          event_ticker: "KXFEDDECISION-27APR",
+          title: "Will the Federal Reserve Cut rates by 25bps at their April 2027 meeting?",
+          yes_sub_title: "Cut 25bps",
+          yes_bid_dollars: "0.1300",
+          yes_ask_dollars: "0.1400",
+          no_bid_dollars: "0.8600",
+          no_ask_dollars: "0.8700",
+          volume_fp: "450000.00",
+          open_interest_fp: "110000.00",
+          close_time: "2027-04-28T18:59:00Z",
+          status: "active"
+        }]
+      }));
+    }
+    if (u.startsWith("https://api.elections.kalshi.com/")) {
+      return new Response(JSON.stringify({ markets: [], events: [] }));
+    }
+    if (u.startsWith("https://api.limitless.exchange/")) {
+      return new Response(JSON.stringify([]));
+    }
+    return new Response(JSON.stringify({ markets: [], events: [] }));
+  }, async () => {
+    const seoRes = await workerFetch(
+      new Request("https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage"),
+      env
+    );
+    assert.equal(seoRes.status, 200);
+    assert.match(seoRes.headers.get("content-type") || "", /text\/html/);
+    const seoCsp = seoRes.headers.get("content-security-policy") || "";
+    assert.match(seoCsp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+    assert.match(seoCsp, /connect-src[^;]*https:\/\/cloudflareinsights\.com/);
+    const seoHtml = await seoRes.text();
+    assert.ok(seoHtml.includes("<title>Polymarket vs Kalshi Arbitrage Scanner"));
+    assert.ok(seoHtml.includes('<meta name="description"'));
+    assert.ok(seoHtml.includes('<link rel="canonical" href="https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage">'));
+    assert.ok(seoHtml.includes('property="og:title"'));
+    assert.ok(seoHtml.includes('"@type":"WebApplication"'));
+    assert.ok(seoHtml.includes("https://sharp.monis.dpdns.org/?slug=fed-apr-2027-seo-cut&amp;src=crossarb-seo"));
+    assert.ok(seoHtml.includes("Trade Poly Leg on Sharp CLOB V2"));
+    assert.ok(seoHtml.includes("npx @moni73/sharp-poly-cli"));
+    assert.ok(seoHtml.includes("https://adityawirawan002.github.io/sharp-poly-cli/"));
+    assert.ok(seoHtml.includes("KXFEDDECISION-27APR-C25"));
+  });
 });
