@@ -1779,4 +1779,14 @@ test("programmatic SEO landing page, robots.txt, sitemap.xml, canonical/JSON-LD,
     assert.ok(seoHtml.includes("https://adityawirawan002.github.io/sharp-poly-cli/"));
     assert.ok(seoHtml.includes("KXFEDDECISION-27APR-C25"));
   });
+
+  const getRes = await workerFetch(new Request("https://arb.monis.dpdns.org/a94e7c3f8b214d609e5f1a3c7d82b4e6.txt"), env);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(await getRes.text(), "a94e7c3f8b214d609e5f1a3c7d82b4e6");
+
+  const headRes = await workerFetch(new Request("https://arb.monis.dpdns.org/a94e7c3f8b214d609e5f1a3c7d82b4e6.txt", { method: "HEAD" }), env);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal((await headRes.text()).length, 0);
 });
