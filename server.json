@@ -1,9 +1,14 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.adityawirawan002/crossarb",
-  "description": "Polymarket vs Kalshi arbitrage & spread scanner API, MCP, and Discord/TG alerts (Base/Sol USDC).",
-  "version": "1.0.0",
+  "title": "CrossArb — Polymarket vs Kalshi Arbitrage Scanner & Sharp CLOB V2 MCP",
+  "description": "Polymarket vs Kalshi arbitrage & spread scanner MCP with Sharp CLOB V2 execution & Base/Sol alerts.",
+  "version": "1.1.0",
   "websiteUrl": "https://arb.monis.dpdns.org",
+  "repository": {
+    "url": "https://github.com/adityawirawan002/crossarb",
+    "source": "github"
+  },
   "remotes": [
     {
       "type": "streamable-http",
