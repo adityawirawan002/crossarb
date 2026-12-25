@@ -1790,3 +1790,110 @@ test("programmatic SEO landing page, robots.txt, sitemap.xml, canonical/JSON-LD,
   assert.equal(headRes.headers.get("content-type"), "text/plain; charset=utf-8");
   assert.equal((await headRes.text()).length, 0);
 });
+
+test("Programmatic SEO /compare/<slug> 10 verticals, sitemap (>=13 URLs), 404 noindex & XSS escaping", async () => {
+  const env = { SIGNING_SECRET: TEST_SECRET, PUBLIC_BASE_URL: "https://arb.monis.dpdns.org" };
+  const expectedSlugs = [
+    "politics",
+    "elections",
+    "crypto",
+    "bitcoin",
+    "economics",
+    "fed-rates",
+    "tech-ai",
+    "geopolitics",
+    "finance",
+    "sports"
+  ];
+
+  // /sitemap.xml includes >= 13 URLs and all 10 /compare/<slug> pages
+  const smRes = await workerFetch(new Request("https://arb.monis.dpdns.org/sitemap.xml"), env);
+  assert.equal(smRes.status, 200);
+  const smXml = await smRes.text();
+  const locs = [...smXml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  assert.ok(locs.length >= 13, `Expected >=13 sitemap URLs, got ${locs.length}`);
+  for (const slug of expectedSlugs) {
+    assert.ok(
+      locs.includes(`https://arb.monis.dpdns.org/compare/${slug}`),
+      `Missing /compare/${slug} in sitemap.xml`
+    );
+  }
+
+  await withMockFetch(async (url) => {
+    const u = String(url);
+    if (u.startsWith("https://gamma-api.polymarket.com/markets")) {
+      return new Response(JSON.stringify([{
+        conditionId: "0xbtcseo27",
+        slug: "btc-150k-2027",
+        question: "Will Bitcoin reach $150,000 before June 2027?",
+        groupItemTitle: "Bitcoin $150k",
+        outcomes: '["Yes", "No"]',
+        outcomePrices: '["0.40", "0.60"]',
+        bestBid: 0.39,
+        bestAsk: 0.40,
+        volume24hr: 310000,
+        liquidity: 120000,
+        endDate: "2027-06-01T00:00:00Z",
+        active: true,
+        closed: false
+      }]));
+    }
+    if (u.includes("series_ticker=KXBTC")) {
+      return new Response(JSON.stringify({
+        markets: [{
+          ticker: "KXBTC-27JUN-150K",
+          event_ticker: "KXBTC-27JUN",
+          title: "Will Bitcoin reach $150,000 before June 2027?",
+          yes_sub_title: "$150,000",
+          yes_bid_dollars: "0.4300",
+          yes_ask_dollars: "0.4400",
+          no_bid_dollars: "0.5600",
+          no_ask_dollars: "0.5700",
+          volume_fp: "500000.00",
+          open_interest_fp: "95000.00",
+          close_time: "2027-06-01T00:00:00Z",
+          status: "active"
+        }]
+      }));
+    }
+    return new Response(JSON.stringify({ markets: [], events: [] }));
+  }, async () => {
+    for (const slug of expectedSlugs) {
+      const res = await workerFetch(new Request(`https://arb.monis.dpdns.org/compare/${slug}`), env);
+      assert.equal(res.status, 200, `Expected 200 for /compare/${slug}`);
+      assert.match(res.headers.get("content-type") || "", /text\/html/);
+      const csp = res.headers.get("content-security-policy") || "";
+      assert.match(csp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+      const html = await res.text();
+      assert.ok(html.includes(`<link rel="canonical" href="https://arb.monis.dpdns.org/compare/${slug}">`));
+      assert.ok(html.includes('"@type":"WebPage"'), `${slug} missing WebPage JSON-LD`);
+      assert.ok(html.includes('"@type":"FAQPage"'), `${slug} missing FAQPage JSON-LD`);
+      assert.ok(html.includes('href="data:image/svg+xml,'), `${slug} missing inline SVG favicon`);
+      assert.ok(html.includes("https://sharp.monis.dpdns.org/copy-whales"), `${slug} missing Sharp CLOB V2 CTA`);
+      assert.ok(html.includes("https://sharp.monis.dpdns.org/perps"), `${slug} missing Polymarket Perps CTA`);
+      assert.ok(html.includes("https://route.monis.dpdns.org/bridge/base-to-polygon"), `${slug} missing Bridge USDC CTA`);
+      assert.ok(html.includes('href="/polymarket-vs-kalshi-arbitrage"'), `${slug} missing hub link`);
+      for (const other of expectedSlugs) {
+        assert.ok(html.includes(`href="/compare/${other}"`), `${slug} missing cross-link to /compare/${other}`);
+      }
+    }
+
+    // HEAD request on valid vertical
+    const headRes = await workerFetch(
+      new Request("https://arb.monis.dpdns.org/compare/crypto", { method: "HEAD" }),
+      env
+    );
+    assert.equal(headRes.status, 200);
+    assert.equal((await headRes.text()).length, 0);
+  });
+
+  // Unknown slug -> 404 HTML with noindex and strict XSS escaping
+  const xssSlug = encodeURIComponent(`<script>alert("xss")</script>`);
+  const badRes = await workerFetch(new Request(`https://arb.monis.dpdns.org/compare/${xssSlug}`), env);
+  assert.equal(badRes.status, 404);
+  assert.match(badRes.headers.get("content-type") || "", /text\/html/);
+  const badHtml = await badRes.text();
+  assert.ok(badHtml.includes('<meta name="robots" content="noindex, nofollow">'));
+  assert.ok(!badHtml.includes('<script>alert("xss")</script>'), "Raw XSS script tag leaked into 404 HTML");
+  assert.ok(badHtml.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+});
