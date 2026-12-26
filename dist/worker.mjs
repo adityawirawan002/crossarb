@@ -283,7 +283,11 @@ async function sha256Hex(message) {
 /* ------------------------------------------------------------------ */
 
 const memoryStore = new Map();
-let snapshotCache = { at: 0, data: null, promise: null };
+const SNAPSHOT_CACHE_KEY = "snapshot:latest:v1";
+const SNAPSHOT_KV_TTL_SECONDS = 900;
+const SNAPSHOT_STALE_MAX_MS = 15 * 60 * 1000;
+const SNAPSHOT_KV_WRITE_MIN_MS = 60 * 1000;
+let snapshotCache = { at: 0, data: null, promise: null, lastKvWriteAt: 0 };
 const x402ReplayStore = new Map();
 let x402FeePayerCache = { value: null, expiresAt: 0 };
 
@@ -297,7 +301,7 @@ export function resetX402FeePayerCache() {
 }
 
 export function __resetSnapshotCache() {
-  snapshotCache = { at: 0, data: null, promise: null };
+  snapshotCache = { at: 0, data: null, promise: null, lastKvWriteAt: 0 };
 }
 
 function isKvBound(env) {
@@ -957,6 +961,27 @@ const NFL_TEAMS = [
   ["washington_commanders", "WAS", ["washington commanders", "commanders", "washington"]]
 ];
 
+function compileTeamTable(table) {
+  const byCode = new Map();
+  const matchers = [];
+  for (const [slug, abbr, aliases] of table) {
+    if (abbr) byCode.set(String(abbr).toUpperCase(), slug);
+    for (const alias of aliases) {
+      matchers.push({
+        slug,
+        len: alias.length,
+        re: new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i")
+      });
+    }
+  }
+  // Longest aliases first so first match equals longest-alias match without scanning shorter aliases
+  matchers.sort((a, b) => b.len - a.len);
+  return { byCode, matchers };
+}
+
+const NBA_TEAM_INDEX = compileTeamTable(NBA_TEAMS);
+const NFL_TEAM_INDEX = compileTeamTable(NFL_TEAMS);
+
 const PERSON_ALIASES = new Map([
   ["aoc", "alexandria ocasio cortez"],
   ["alexandria ocasio cortez", "alexandria ocasio cortez"],
@@ -1006,35 +1031,49 @@ export function normalizePersonName(raw) {
   return cleaned;
 }
 
+const RE_YEARS = /\b(20[2-9]\d)\b/g;
+const RE_MONTHS = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/g;
+const RE_NUMBERS = /(\$[\d,]+(?:\.\d+)?(?:[kmb]\b)?|\b\d+(?:\.\d+)?\s*%|\b\d+\+?\s*bps\b)/gi;
+const RE_DIR_UP = /\b(above|over|greater|exceed|more than|increase|hike|higher|rise|reach above)\b/;
+const RE_DIR_DOWN = /\b(below|under|less than|decrease|cut|lower|fall|drop|dip)\b/;
+const RE_WORD_SCAN = /[A-Za-z0-9]+/g;
+const RE_ALL_DIGITS = /^\d+$/;
+const RE_ENTITY_CAP = /^[A-Z][a-z]{2,}/;
+const RE_ENTITY_ACR = /^[A-Z]{2,5}$/;
+
 function extractYears(text) {
   const years = new Set();
   const str = String(text || "");
-  const matches = str.match(/\b(20[2-9]\d)\b/g);
-  if (matches) {
-    for (const m of matches) years.add(Number(m));
+  if (!str.includes("20")) return years;
+  RE_YEARS.lastIndex = 0;
+  let m;
+  while ((m = RE_YEARS.exec(str)) !== null) {
+    years.add(Number(m[1]));
   }
   return years;
 }
 
-function extractMonths(text) {
+function extractMonths(text, alreadyLower = false) {
   const months = new Set();
-  const lower = String(text || "").toLowerCase();
-  const regex = /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/g;
+  const lower = alreadyLower ? text : String(text || "").toLowerCase();
+  RE_MONTHS.lastIndex = 0;
   let m;
-  while ((m = regex.exec(lower)) !== null) {
+  while ((m = RE_MONTHS.exec(lower)) !== null) {
     const num = MONTHS[m[1]];
     if (num) months.add(num);
   }
   return months;
 }
 
-function extractNumbers(text) {
+function extractNumbers(text, lowerOverride = null) {
   const nums = [];
   const str = String(text || "");
+  const lower = lowerOverride !== null ? lowerOverride : str.toLowerCase();
+  if (!str.includes("$") && !str.includes("%") && !lower.includes("bps")) return nums;
   // Capture dollar values like $100,000, $100k, $6000.00, percentages like 4.0%, bps like 25 bps
-  const regex = /(\$[\d,]+(?:\.\d+)?(?:[kmb]\b)?|\b\d+(?:\.\d+)?\s*%|\b\d+\+?\s*bps\b)/gi;
+  RE_NUMBERS.lastIndex = 0;
   let m;
-  while ((m = regex.exec(str)) !== null) {
+  while ((m = RE_NUMBERS.exec(str)) !== null) {
     const raw = m[1].toLowerCase().replace(/,/g, "").trim();
     if (raw.startsWith("$")) {
       const numPart = parseFloat(raw.slice(1));
@@ -1055,21 +1094,22 @@ function extractNumbers(text) {
   return nums;
 }
 
-function extractDirection(text) {
-  const lower = String(text || "").toLowerCase();
-  const hasUp = /\b(above|over|greater|exceed|more than|increase|hike|higher|rise|reach above)\b/.test(lower);
-  const hasDown = /\b(below|under|less than|decrease|cut|lower|fall|drop|dip)\b/.test(lower);
+function extractDirection(text, lowerOverride = null) {
+  const lower = lowerOverride !== null ? lowerOverride : String(text || "").toLowerCase();
+  const hasUp = RE_DIR_UP.test(lower);
+  const hasDown = RE_DIR_DOWN.test(lower);
   if (hasUp && !hasDown) return "up";
   if (hasDown && !hasUp) return "down";
   return null;
 }
 
-function extractFedSignature(market) {
-  const ticker = String(market.id || "").toUpperCase();
-  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
-  const lower = combined.toLowerCase();
+function extractFedSignature(market, ctx = null) {
+  const ticker = ctx ? ctx.ticker : String(market.id || "").toUpperCase();
+  const combined = ctx ? ctx.combined : `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
+  const lower = ctx ? ctx.combinedLower : combined.toLowerCase();
 
   const isFedTicker = ticker.startsWith("KXFEDDECISION-");
+  if (!isFedTicker && !lower.includes("fed") && !lower.includes("fomc")) return null;
   const isFedText =
     /\b(fed|federal reserve|fomc)\b/.test(lower) &&
     /\b(rate|rates|bps|interest|hike|cut|no change|maintains|decision)\b/.test(lower) &&
@@ -1120,11 +1160,20 @@ function extractFedSignature(market) {
   return { year, month, bucket };
 }
 
-function extractElectionSignature(market) {
-  const ticker = String(market.id || "").toUpperCase();
-  const series = String(market.seriesTicker || "").toUpperCase();
-  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
-  const lower = combined.toLowerCase();
+function extractElectionSignature(market, ctx = null) {
+  const ticker = ctx ? ctx.ticker : String(market.id || "").toUpperCase();
+  const series = ctx ? ctx.series : String(market.seriesTicker || "").toUpperCase();
+  const combined = ctx ? ctx.qEvent : `${market.question || ""} ${market.eventTitle || ""}`;
+  const lower = ctx ? ctx.qEventLower : combined.toLowerCase();
+
+  const isPresTicker =
+    series === "KXPRESPERSON" ||
+    series === "KXPRESNOMD" ||
+    series === "KXPRESNOMR" ||
+    ticker.startsWith("KXPRESPERSON-") ||
+    ticker.startsWith("KXPRESNOMD-") ||
+    ticker.startsWith("KXPRESNOMR-");
+  if (!isPresTicker && !lower.includes("presiden")) return null;
 
   // Exclude state-level winners ("Rhode Island Winner") or "odds leader" meta markets
   if (/\b(vice[\s-]*presiden\w*|vp\s+nominee|running\s+mate|odds leader|odds hit|rhode island|massachusetts|utah|texas|california|florida|pennsylvania|michigan|georgia|wisconsin|arizona|nevada|north carolina|ohio|virginia|senate|house|governor|mayor)\b/.test(lower)) {
@@ -1169,33 +1218,36 @@ function extractElectionSignature(market) {
   return { raceType, year, candidate };
 }
 
-function resolveTeam(table, text, tickerSuffix) {
+function resolveTeam(teamIndex, text, tickerSuffix) {
   const code = String(tickerSuffix || "").toUpperCase();
   if (code) {
-    const byCode = table.find(([, abbr]) => abbr === code);
-    if (byCode) return byCode[0];
+    const byCode = teamIndex.byCode.get(code);
+    if (byCode) return byCode;
   }
   const lower = String(text || "").toLowerCase();
-  // Match longest aliases first so "los angeles lakers" beats ambiguous city prefixes
-  let best = null;
-  let bestLen = 0;
-  for (const [slug, , aliases] of table) {
-    for (const alias of aliases) {
-      const re = new RegExp(`\\b${alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
-      if (re.test(lower) && alias.length > bestLen) {
-        best = slug;
-        bestLen = alias.length;
-      }
-    }
+  for (const matcher of teamIndex.matchers) {
+    if (matcher.re.test(lower)) return matcher.slug;
   }
-  return best;
+  return null;
 }
 
-function extractChampionshipSignature(market) {
-  const ticker = String(market.id || "").toUpperCase();
-  const series = String(market.seriesTicker || "").toUpperCase();
-  const combined = `${market.question || ""} ${market.eventTitle || ""}`;
-  const lower = combined.toLowerCase();
+function extractChampionshipSignature(market, ctx = null) {
+  const ticker = ctx ? ctx.ticker : String(market.id || "").toUpperCase();
+  const series = ctx ? ctx.series : String(market.seriesTicker || "").toUpperCase();
+  const combined = ctx ? ctx.qEvent : `${market.question || ""} ${market.eventTitle || ""}`;
+  const lower = ctx ? ctx.qEventLower : combined.toLowerCase();
+
+  const isChampCandidate =
+    series === "KXNBA" ||
+    series === "KXSB" ||
+    ticker.startsWith("KXNBA-") ||
+    ticker.startsWith("KXSB-") ||
+    lower.includes("nba") ||
+    lower.includes("super bowl") ||
+    lower.includes("pro football") ||
+    lower.includes("pro basketball") ||
+    lower.includes("nfl");
+  if (!isChampCandidate) return null;
 
   // Reject conference/matchup/game-level submarkets
   if (/\b(afc|nfc|eastern|western|conference|division|exact matchup|mvp|playoffs.*advance|game\s+\d|wins on \d{4})\b/.test(lower)) {
@@ -1231,20 +1283,21 @@ function extractChampionshipSignature(market) {
   }
   if (!year) return null;
 
-  const table = league === "nba_champ" ? NBA_TEAMS : NFL_TEAMS;
-  const team = resolveTeam(table, `${market.subTitle || ""} ${market.question || ""}`, suffix);
+  const teamIndex = league === "nba_champ" ? NBA_TEAM_INDEX : NFL_TEAM_INDEX;
+  const team = resolveTeam(teamIndex, `${market.subTitle || ""} ${market.question || ""}`, suffix);
   if (!team) return null;
 
   return { league, year, team };
 }
 
-function extractRecessionSignature(market) {
-  const ticker = String(market.id || "").toUpperCase();
-  const series = String(market.seriesTicker || "").toUpperCase();
-  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
-  const lower = combined.toLowerCase();
+function extractRecessionSignature(market, ctx = null) {
+  const ticker = ctx ? ctx.ticker : String(market.id || "").toUpperCase();
+  const series = ctx ? ctx.series : String(market.seriesTicker || "").toUpperCase();
+  const combined = ctx ? ctx.combined : `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
+  const lower = ctx ? ctx.combinedLower : combined.toLowerCase();
 
   const isKalshiRec = series === "KXRECSSNBER" || ticker.startsWith("KXRECSSNBER-");
+  if (!isKalshiRec && !lower.includes("recession")) return null;
   const isNegatedRec =
     /\b(not\s+(?:enter|be\s+in|have|fall\s+into)|no\s+recession|avoid\s+(?:a\s+)?recession|without\s+(?:a\s+)?recession|won't\s+enter|will\s+not\s+enter)\b/.test(
       lower
@@ -1274,9 +1327,18 @@ function extractRecessionSignature(market) {
   return { year };
 }
 
-function extractCryptoThresholdSignature(market) {
-  const combined = `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
-  const lower = combined.toLowerCase();
+function extractCryptoThresholdSignature(market, ctx = null) {
+  const combined = ctx ? ctx.combined : `${market.question || ""} ${market.subTitle || ""} ${market.eventTitle || ""}`;
+  const lower = ctx ? ctx.combinedLower : combined.toLowerCase();
+
+  if (
+    !lower.includes("bit") &&
+    !lower.includes("btc") &&
+    !lower.includes("eth") &&
+    !lower.includes("sol")
+  ) {
+    return null;
+  }
 
   let asset = null;
   if (/\b(bitcoin|btc)\b/.test(lower)) asset = "BTC";
@@ -1287,7 +1349,7 @@ function extractCryptoThresholdSignature(market) {
   // Ignore up-or-down 5m/15m/hourly markets without explicit strike prices
   if (/\bup or down\b/.test(lower)) return null;
 
-  const direction = extractDirection(combined);
+  const direction = extractDirection(combined, lower);
   if (!direction) return null;
 
   const usdNums = extractNumbers(combined).filter((n) => n.kind === "usd" && n.value >= 10);
@@ -1315,50 +1377,94 @@ function extractCryptoThresholdSignature(market) {
 }
 
 function tokenizeText(text) {
-  const raw = String(text || "")
-    .replace(/['’`]/g, "")
-    .replace(/[^A-Za-z0-9\s]/g, " ");
+  let str = String(text || "");
+  if (str.includes("'") || str.includes("’") || str.includes("`")) {
+    str = str.replace(/['’`]/g, "");
+  }
   const tokens = new Set();
+  const tokenArr = [];
   const entityTokens = new Set();
-  for (const word of raw.split(/\s+/)) {
-    if (!word) continue;
+  RE_WORD_SCAN.lastIndex = 0;
+  let m;
+  while ((m = RE_WORD_SCAN.exec(str)) !== null) {
+    const word = m[0];
+    if (word.length < 3) continue;
     const low = word.toLowerCase();
-    if (low.length < 3 || STOPWORDS.has(low) || /^\d+$/.test(low)) continue;
-    tokens.add(low);
-    if (/^[A-Z][a-z]{2,}/.test(word) || /^[A-Z]{2,5}$/.test(word)) {
+    if (STOPWORDS.has(low) || RE_ALL_DIGITS.test(low)) continue;
+    if (!tokens.has(low)) {
+      tokens.add(low);
+      tokenArr.push(low);
+    }
+    const c0 = word.charCodeAt(0);
+    if (c0 >= 65 && c0 <= 90 && (RE_ENTITY_CAP.test(word) || RE_ENTITY_ACR.test(word))) {
       entityTokens.add(low);
     }
   }
-  return { tokens, entityTokens };
+  return { tokens, tokenArr, entityTokens };
+}
+
+function bucketNumbersByKind(nums) {
+  if (!nums.length) return null;
+  const usd = [];
+  const pct = [];
+  const bps = [];
+  for (const n of nums) {
+    if (n.kind === "usd") usd.push(n.value);
+    else if (n.kind === "pct") pct.push(n.value);
+    else if (n.kind === "bps") bps.push(n.value);
+  }
+  return { usd, pct, bps };
 }
 
 export function extractMarketSignature(market) {
-  const fed = extractFedSignature(market);
+  const ticker = String(market.id || "").toUpperCase();
+  const series = String(market.seriesTicker || "").toUpperCase();
+  const question = market.question || "";
+  const subTitle = market.subTitle || "";
+  const eventTitle = market.eventTitle || "";
+  const qEvent = `${question} ${eventTitle}`;
+  const combined = `${question} ${subTitle} ${eventTitle}`;
+  const ctx = {
+    ticker,
+    series,
+    qEvent,
+    qEventLower: qEvent.toLowerCase(),
+    combined,
+    combinedLower: combined.toLowerCase()
+  };
+
+  const fed = extractFedSignature(market, ctx);
   if (fed) return { domain: "fed", fed };
 
-  const election = extractElectionSignature(market);
+  const election = extractElectionSignature(market, ctx);
   if (election) return { domain: "election", election };
 
-  const championship = extractChampionshipSignature(market);
+  const championship = extractChampionshipSignature(market, ctx);
   if (championship) return { domain: "championship", championship };
 
-  const recession = extractRecessionSignature(market);
+  const recession = extractRecessionSignature(market, ctx);
   if (recession) return { domain: "recession", recession };
 
-  const crypto = extractCryptoThresholdSignature(market);
+  const crypto = extractCryptoThresholdSignature(market, ctx);
   if (crypto) return { domain: "crypto", crypto };
 
-  const fullText = `${market.question || ""} ${market.subTitle || ""}`.trim();
-  const { tokens, entityTokens } = tokenizeText(fullText);
+  const fullText = `${question} ${subTitle}`.trim();
+  const fullLower = fullText.toLowerCase();
+  const { tokens, tokenArr, entityTokens } = tokenizeText(fullText);
+  const numbers = extractNumbers(fullText, fullLower);
   return {
     domain: "general",
     general: {
       years: extractYears(fullText),
-      months: extractMonths(fullText),
-      numbers: extractNumbers(fullText),
-      direction: extractDirection(fullText),
+      months: extractMonths(fullLower, true),
+      numbers,
+      numbersByKind: bucketNumbersByKind(numbers),
+      direction: extractDirection(fullText, fullLower),
       tokens,
-      entityTokens
+      tokenArr,
+      entityTokens,
+      tokenWeightSum: 0,
+      idfMapRef: null
     }
   };
 }
@@ -1370,9 +1476,28 @@ function setsIntersect(a, b) {
   return false;
 }
 
-function numbersCompatible(numsA, numsB) {
+function numericBucketsAgree(a, b) {
+  if (!a.length || !b.length) return true;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    for (let j = 0; j < b.length; j += 1) {
+      const y = b[j];
+      const tol = Math.max(0.01, Math.max(Math.abs(x), Math.abs(y)) * 0.01);
+      if (Math.abs(x - y) <= tol) return true;
+    }
+  }
+  return false;
+}
+
+function numbersCompatible(numsA, numsB, bucketsA = null, bucketsB = null) {
   if (!numsA.length || !numsB.length) return true;
-  // If both sides contain numbers of the same kind, at least one pair must agree within 1%
+  if (bucketsA && bucketsB) {
+    return (
+      numericBucketsAgree(bucketsA.usd, bucketsB.usd) &&
+      numericBucketsAgree(bucketsA.pct, bucketsB.pct) &&
+      numericBucketsAgree(bucketsA.bps, bucketsB.bps)
+    );
+  }
   for (const kind of ["usd", "pct", "bps"]) {
     const a = numsA.filter((n) => n.kind === kind);
     const b = numsB.filter((n) => n.kind === kind);
@@ -1491,7 +1616,7 @@ export function scorePairMatch(poly, kalshi, idfMap = null) {
   if (a.direction && b.direction && a.direction !== b.direction) return null;
 
   // Hard Numeric threshold guard
-  if (!numbersCompatible(a.numbers, b.numbers)) return null;
+  if (!numbersCompatible(a.numbers, b.numbers, a.numbersByKind, b.numbersByKind)) return null;
 
   // Hard Date proximity guard: require close-date <= 14 days unless exact same (year, month) OR exact same far-future year (e.g., 2050/2099)
   const exactYearMonth =
@@ -1506,17 +1631,17 @@ export function scorePairMatch(poly, kalshi, idfMap = null) {
 
   // Weighted IDF/Jaccard + Entity overlap
   if (a.tokens.size < 2 || b.tokens.size < 2) return null;
+  const aArr = a.tokenArr || [...a.tokens];
+  const bArr = b.tokenArr || [...b.tokens];
   let interWeight = 0;
-  let unionWeight = 0;
   let sharedCount = 0;
   let sharedEntities = 0;
   const sharedTokens = [];
 
-  const union = new Set([...a.tokens, ...b.tokens]);
-  for (const tok of union) {
-    const w = idfMap ? (idfMap.get(tok) || 1.5) : 1.5;
-    unionWeight += w;
-    if (a.tokens.has(tok) && b.tokens.has(tok)) {
+  for (let i = 0; i < aArr.length; i += 1) {
+    const tok = aArr[i];
+    if (b.tokens.has(tok)) {
+      const w = idfMap ? (idfMap.get(tok) || 1.5) : 1.5;
       interWeight += w;
       sharedCount += 1;
       sharedTokens.push(tok);
@@ -1527,6 +1652,19 @@ export function scorePairMatch(poly, kalshi, idfMap = null) {
   }
 
   if (sharedCount < 2) return null;
+  let weightSumA = a.idfMapRef === idfMap && a.tokenWeightSum > 0 ? a.tokenWeightSum : 0;
+  if (!weightSumA) {
+    for (let i = 0; i < aArr.length; i += 1) {
+      weightSumA += idfMap ? (idfMap.get(aArr[i]) || 1.5) : 1.5;
+    }
+  }
+  let weightSumB = b.idfMapRef === idfMap && b.tokenWeightSum > 0 ? b.tokenWeightSum : 0;
+  if (!weightSumB) {
+    for (let i = 0; i < bArr.length; i += 1) {
+      weightSumB += idfMap ? (idfMap.get(bArr[i]) || 1.5) : 1.5;
+    }
+  }
+  const unionWeight = weightSumA + weightSumB - interWeight;
   const weightedJaccard = unionWeight > 0 ? interWeight / unionWeight : 0;
   if (weightedJaccard < 0.42) return null;
   if (sharedEntities < 1 && weightedJaccard < 0.6) return null;
@@ -1550,7 +1688,9 @@ function buildIdfMap(markets) {
     const sig = m._sig;
     if (!sig || sig.domain !== "general") continue;
     total += 1;
-    for (const tok of sig.general.tokens) {
+    const arr = sig.general.tokenArr;
+    for (let i = 0; i < arr.length; i += 1) {
+      const tok = arr[i];
       df.set(tok, (df.get(tok) || 0) + 1);
     }
   }
@@ -1561,50 +1701,116 @@ function buildIdfMap(markets) {
   return idf;
 }
 
+function structuredDomainKey(sig) {
+  if (sig.domain === "fed") {
+    return `fed|${sig.fed.year}|${sig.fed.month}|${sig.fed.bucket}`;
+  }
+  if (sig.domain === "election") {
+    return `election|${sig.election.raceType}|${sig.election.year}|${sig.election.candidate}`;
+  }
+  if (sig.domain === "championship") {
+    return `championship|${sig.championship.league}|${sig.championship.year}|${sig.championship.team}`;
+  }
+  if (sig.domain === "recession") {
+    return `recession|${sig.recession.year}`;
+  }
+  if (sig.domain === "crypto") {
+    return `crypto|${sig.crypto.asset}|${sig.crypto.direction}`;
+  }
+  return null;
+}
+
 export function matchMarkets(polyMarkets, kalshiMarkets, now = nowSec()) {
   const polyList = polyMarkets.map((m) => ({ ...m, _sig: extractMarketSignature(m) }));
   const kalshiList = kalshiMarkets.map((m) => ({ ...m, _sig: extractMarketSignature(m) }));
   const idfMap = buildIdfMap([...polyList, ...kalshiList]);
 
-  // Group by domain for fast O(sum(n_d * m_d)) matching
-  const kalshiByDomain = new Map();
-  for (const k of kalshiList) {
-    const d = k._sig.domain;
-    if (!kalshiByDomain.has(d)) kalshiByDomain.set(d, []);
-    kalshiByDomain.get(d).push(k);
+  // Precompute per-market IDF weight sums once so general scoring allocates zero Sets
+  for (const m of polyList) {
+    if (m._sig.domain !== "general") continue;
+    const g = m._sig.general;
+    let sum = 0;
+    for (let i = 0; i < g.tokenArr.length; i += 1) sum += idfMap.get(g.tokenArr[i]) || 1.5;
+    g.tokenWeightSum = sum;
+    g.idfMapRef = idfMap;
+  }
+  for (const m of kalshiList) {
+    if (m._sig.domain !== "general") continue;
+    const g = m._sig.general;
+    let sum = 0;
+    for (let i = 0; i < g.tokenArr.length; i += 1) sum += idfMap.get(g.tokenArr[i]) || 1.5;
+    g.tokenWeightSum = sum;
+    g.idfMapRef = idfMap;
   }
 
-  // Further index general Kalshi markets by token to stay ultra-fast (<5ms in Worker CPU)
+  // O(N+M) exact-key hash buckets for structured domains + inverted token index for general
+  const kalshiByExactKey = new Map();
+  const generalKalshi = [];
   const kalshiTokenIndex = new Map();
-  for (const k of kalshiByDomain.get("general") || []) {
-    for (const tok of k._sig.general.tokens) {
-      if (!kalshiTokenIndex.has(tok)) kalshiTokenIndex.set(tok, []);
-      kalshiTokenIndex.get(tok).push(k);
+  for (const k of kalshiList) {
+    const exactKey = structuredDomainKey(k._sig);
+    if (exactKey) {
+      let bucket = kalshiByExactKey.get(exactKey);
+      if (!bucket) {
+        bucket = [];
+        kalshiByExactKey.set(exactKey, bucket);
+      }
+      bucket.push(k);
+      continue;
+    }
+    if (k._sig.domain === "general") {
+      const kIdx = generalKalshi.length;
+      generalKalshi.push(k);
+      const arr = k._sig.general.tokenArr;
+      for (let i = 0; i < arr.length; i += 1) {
+        const tok = arr[i];
+        let bucket = kalshiTokenIndex.get(tok);
+        if (!bucket) {
+          bucket = [];
+          kalshiTokenIndex.set(tok, bucket);
+        }
+        bucket.push(kIdx);
+      }
     }
   }
+
+  const seenStamp = new Int32Array(generalKalshi.length);
+  let stamp = 0;
 
   const candidates = [];
   for (const p of polyList) {
     const d = p._sig.domain;
-    let pool;
     if (d === "general") {
-      const seen = new Set();
-      pool = [];
-      for (const tok of p._sig.general.tokens) {
+      const arr = p._sig.general.tokenArr;
+      if (arr.length < 2) continue;
+      stamp += 1;
+      for (let i = 0; i < arr.length; i += 1) {
+        const tok = arr[i];
         const bucket = kalshiTokenIndex.get(tok);
         if (!bucket || bucket.length > 60) continue;
-        for (const k of bucket) {
-          if (!seen.has(k.id)) {
-            seen.add(k.id);
-            pool.push(k);
-          }
+        for (let j = 0; j < bucket.length; j += 1) {
+          const kIdx = bucket[j];
+          if (seenStamp[kIdx] === stamp) continue;
+          seenStamp[kIdx] = stamp;
+          const k = generalKalshi[kIdx];
+          const match = scorePairMatch(p, k, idfMap);
+          if (!match || match.matchConfidence < 65) continue;
+          candidates.push({
+            poly: p,
+            kalshi: k,
+            match,
+            volume: toNum(p.volumeUsd) + toNum(k.volumeUsd)
+          });
         }
       }
-    } else {
-      pool = kalshiByDomain.get(d) || [];
+      continue;
     }
 
-    for (const k of pool) {
+    const exactKey = structuredDomainKey(p._sig);
+    const pool = exactKey ? kalshiByExactKey.get(exactKey) : null;
+    if (!pool) continue;
+    for (let i = 0; i < pool.length; i += 1) {
+      const k = pool[i];
       const match = scorePairMatch(p, k, idfMap);
       if (!match || match.matchConfidence < 65) continue;
       candidates.push({
@@ -2030,28 +2236,111 @@ export async function loadSnapshot(env = {}) {
   };
 }
 
-async function getSnapshot(env = {}) {
-  const ttl = Math.max(5, Number(env.SNAPSHOT_TTL_SECONDS || 45));
-  const nowMs = Date.now();
-  if (snapshotCache.data && nowMs - snapshotCache.at < ttl * 1000) {
-    return snapshotCache.data;
+async function readKvSnapshot(env) {
+  if (!isKvBound(env)) return null;
+  try {
+    const raw = await kvGet(env, SNAPSHOT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !Array.isArray(parsed.opportunities) ||
+      !parsed.stats ||
+      typeof parsed.stats !== "object"
+    ) {
+      return null;
+    }
+    const fetchedAtMs = Date.parse(String(parsed.fetchedAt || ""));
+    if (!Number.isFinite(fetchedAtMs)) return null;
+    const ageMs = Date.now() - fetchedAtMs;
+    if (ageMs < 0 || ageMs > SNAPSHOT_STALE_MAX_MS) return null;
+    return { data: parsed, ageMs, fetchedAtMs };
+  } catch {
+    return null;
   }
-  if (snapshotCache.promise) return snapshotCache.promise;
+}
 
+async function writeKvSnapshot(env, data) {
+  if (!isKvBound(env)) return;
+  try {
+    await kvPut(env, SNAPSHOT_CACHE_KEY, data, {
+      expirationTtl: SNAPSHOT_KV_TTL_SECONDS
+    });
+  } catch {
+    /* snapshot KV persistence is best-effort */
+  }
+}
+
+function refreshSnapshotInFlight(env = {}) {
+  if (snapshotCache.promise) return snapshotCache.promise;
   snapshotCache.promise = (async () => {
     try {
       const data = await loadSnapshot(env);
-      snapshotCache = { at: Date.now(), data, promise: null };
+      const now = Date.now();
+      const shouldPersist = isKvBound(env) && now - snapshotCache.lastKvWriteAt >= SNAPSHOT_KV_WRITE_MIN_MS;
+      snapshotCache = {
+        at: now,
+        data,
+        promise: null,
+        lastKvWriteAt: shouldPersist ? now : snapshotCache.lastKvWriteAt
+      };
+      if (shouldPersist) {
+        await writeKvSnapshot(env, data);
+      }
       return data;
     } catch (error) {
       snapshotCache.promise = null;
-      if (snapshotCache.data && Date.now() - snapshotCache.at < 600_000) {
-        return snapshotCache.data;
-      }
       throw error;
     }
   })();
   return snapshotCache.promise;
+}
+
+async function getSnapshot(env = {}, ctx = null) {
+  const ttlMs = Math.max(5, Number(env.SNAPSHOT_TTL_SECONDS || 45)) * 1000;
+  const nowMs = Date.now();
+  if (snapshotCache.data && nowMs - snapshotCache.at < ttlMs) {
+    return snapshotCache.data;
+  }
+
+  // Cold isolates read the warm KV snapshot populated by cron/recent isolates
+  // before triggering a 17-upstream live fetch, keeping p99 CPU near ~1ms.
+  if (!snapshotCache.promise && isKvBound(env)) {
+    const kvSnap = await readKvSnapshot(env);
+    if (kvSnap) {
+      const kvFreshWindowMs = Math.max(ttlMs, 180_000);
+      snapshotCache = {
+        at: kvSnap.fetchedAtMs,
+        data: kvSnap.data,
+        promise: null,
+        lastKvWriteAt: Math.max(snapshotCache.lastKvWriteAt, kvSnap.fetchedAtMs)
+      };
+      if (kvSnap.ageMs < kvFreshWindowMs) {
+        if (kvSnap.ageMs >= ttlMs && ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(refreshSnapshotInFlight(env).catch(() => {}));
+        }
+        return kvSnap.data;
+      }
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(refreshSnapshotInFlight(env).catch(() => {}));
+        return kvSnap.data;
+      }
+    }
+  }
+
+  try {
+    return await refreshSnapshotInFlight(env);
+  } catch (error) {
+    if (snapshotCache.data && Date.now() - snapshotCache.at < 600_000) {
+      return snapshotCache.data;
+    }
+    const kvSnap = await readKvSnapshot(env);
+    if (kvSnap) {
+      return kvSnap.data;
+    }
+    throw error;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3283,6 +3572,14 @@ export async function scheduled(event = {}, env = {}, ctx = {}) {
   let snapshot;
   try {
     snapshot = await loadSnapshot(env);
+    const nowMs = Date.now();
+    snapshotCache = {
+      at: nowMs,
+      data: snapshot,
+      promise: null,
+      lastKvWriteAt: nowMs
+    };
+    await writeKvSnapshot(env, snapshot);
   } catch (error) {
     summary.ok = false;
     summary.errors.push(`snapshot: ${String(error?.message || error).slice(0, 160)}`);
@@ -3526,7 +3823,7 @@ function csvResponse(opps) {
   });
 }
 
-async function handleSpreads(request, env, { pro = false } = {}) {
+async function handleSpreads(request, env, { pro = false, ctx = null } = {}) {
   const url = new URL(request.url);
   let auth = null;
   if (pro) {
@@ -3536,7 +3833,7 @@ async function handleSpreads(request, env, { pro = false } = {}) {
 
   let snapshot;
   try {
-    snapshot = await getSnapshot(env);
+    snapshot = await getSnapshot(env, ctx);
   } catch (error) {
     return errorResponse(
       502,
@@ -3956,7 +4253,7 @@ async function handleX402Discovery(request, env, options = {}) {
   );
 }
 
-async function handleX402Arbs(request, env) {
+async function handleX402Arbs(request, env, ctx = null) {
   const reqUrl = new URL(request.url);
   const publicBase = (env?.PUBLIC_BASE_URL || reqUrl.origin || BASE_URL).replace(/\/+$/, "");
   const resourceUrl = `${publicBase}${X402_RESOURCE_PATH}`;
@@ -4131,7 +4428,7 @@ async function handleX402Arbs(request, env) {
 
   let snapshot;
   try {
-    snapshot = await getSnapshot(env);
+    snapshot = await getSnapshot(env, ctx);
   } catch (error) {
     return errorResponse(
       502,
@@ -4357,7 +4654,7 @@ async function mcpHandleInBandX402(id, params, args, request, env, path, handler
   return mcpOk(id, errOut);
 }
 
-async function mcpHandle(message, request, env) {
+async function mcpHandle(message, request, env, ctx = null) {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
     return mcpErr(null, -32600, "Invalid Request");
   }
@@ -4389,7 +4686,7 @@ async function mcpHandle(message, request, env) {
 
     let snapshot;
     try {
-      snapshot = await getSnapshot(env);
+      snapshot = await getSnapshot(env, ctx);
     } catch {
       return mcpErr(id, -32603, "Polymarket or Kalshi public data is temporarily unavailable.");
     }
@@ -4506,7 +4803,7 @@ async function isRootJsonRpcPost(request) {
   }
 }
 
-async function handleMcp(request, env) {
+async function handleMcp(request, env, ctx = null) {
   let body;
   try {
     body = await readJson(request);
@@ -4514,12 +4811,12 @@ async function handleMcp(request, env) {
     return jsonResponse(mcpErr(null, -32700, "Parse error"), 400);
   }
   if (Array.isArray(body)) {
-    const results = await Promise.all(body.map((message) => mcpHandle(message, request, env)));
+    const results = await Promise.all(body.map((message) => mcpHandle(message, request, env, ctx)));
     const cleaned = results.filter((result) => result !== null);
     if (!cleaned.length) return new Response(null, { status: 202, headers: CORS });
     return jsonResponse(cleaned);
   }
-  const result = await mcpHandle(body, request, env);
+  const result = await mcpHandle(body, request, env, ctx);
   if (result === null) return new Response(null, { status: 202, headers: CORS });
   return jsonResponse(result);
 }
@@ -5878,7 +6175,7 @@ export async function fetch(request, env = {}, ctx = {}) {
   try {
     if (path === "/" || path === "/index.html") {
       if (request.method === "POST" && path === "/" && (await isRootJsonRpcPost(request))) {
-        return await handleMcp(request, env);
+        return await handleMcp(request, env, ctx);
       }
       if (request.method !== "GET" && request.method !== "HEAD") {
         return errorResponse(405, "method_not_allowed", "Use GET for the dashboard.");
@@ -5892,7 +6189,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       }
       let snapshot = null;
       try {
-        snapshot = await getSnapshot(env);
+        snapshot = await getSnapshot(env, ctx);
       } catch {
         snapshot = null;
       }
@@ -5926,7 +6223,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       }
       let snapshot = null;
       try {
-        snapshot = await getSnapshot(env);
+        snapshot = await getSnapshot(env, ctx);
       } catch {
         snapshot = null;
       }
@@ -5973,7 +6270,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       }
       let snapshot = null;
       try {
-        snapshot = await getSnapshot(env);
+        snapshot = await getSnapshot(env, ctx);
       } catch {
         snapshot = null;
       }
@@ -5993,7 +6290,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       }
       let snapshot = null;
       try {
-        snapshot = await getSnapshot(env);
+        snapshot = await getSnapshot(env, ctx);
       } catch {
         snapshot = null;
       }
@@ -6028,6 +6325,15 @@ export async function fetch(request, env = {}, ctx = {}) {
     }
 
     if (path === "/api/health" || path === "/health") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET or HEAD for health.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", ...CORS }
+        });
+      }
       const kvBound = isKvBound(env);
       return jsonResponse({
         ok: true,
@@ -6061,14 +6367,14 @@ export async function fetch(request, env = {}, ctx = {}) {
       if (request.method !== "GET") {
         return errorResponse(405, "method_not_allowed", "Use GET for spreads.");
       }
-      return await handleSpreads(request, env, { pro: false });
+      return await handleSpreads(request, env, { pro: false, ctx });
     }
 
     if (path === "/api/pro/spreads") {
       if (request.method !== "GET") {
         return errorResponse(405, "method_not_allowed", "Use GET for Pro spreads.");
       }
-      return await handleSpreads(request, env, { pro: true });
+      return await handleSpreads(request, env, { pro: true, ctx });
     }
 
     if (path === "/api/pro/alerts") {
@@ -6110,7 +6416,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       if (request.method !== "GET" && request.method !== "HEAD") {
         return errorResponse(405, "method_not_allowed", "Use GET or HEAD for the x402 arbitrage feed.");
       }
-      return await handleX402Arbs(request, env);
+      return await handleX402Arbs(request, env, ctx);
     }
 
     if (path === "/mcp") {
@@ -6123,10 +6429,31 @@ export async function fetch(request, env = {}, ctx = {}) {
           headers: { ...CORS, "content-type": "application/json; charset=utf-8" }
         });
       }
-      if (request.method !== "POST") {
-        return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
+      if (request.method === "GET") {
+        const baseUrl = String(env.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+        return jsonResponse(
+          {
+            ok: true,
+            protocol: "mcp-jsonrpc-2.0",
+            protocolVersion: "2025-03-26",
+            transport: "streamable-http",
+            endpoint: `${baseUrl}/mcp`,
+            method: "POST",
+            discovery: `${baseUrl}/.well-known/mcp.json`,
+            serverInfo: { name: SERVICE, version: VERSION },
+            auth: "none",
+            toolsCount: MCP_TOOLS.length,
+            tools: MCP_TOOLS.map((t) => t.name),
+            usage: `Send JSON-RPC 2.0 POST requests to ${baseUrl}/mcp (initialize, tools/list, tools/call).`
+          },
+          200,
+          { "cache-control": "public, max-age=300" }
+        );
       }
-      return await handleMcp(request, env);
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC or GET for discovery.");
+      }
+      return await handleMcp(request, env, ctx);
     }
 
     if (path === "/openapi.json") {
@@ -6168,6 +6495,15 @@ export async function fetch(request, env = {}, ctx = {}) {
       });
     }
     if (path === "/.well-known/glama.json") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for Glama metadata.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=3600", ...CORS }
+        });
+      }
       return jsonResponse({ $schema: "https://glama.ai/mcp/schemas/connector.json", maintainers: ["adityawirawan002"] }, 200, { "cache-control": "public, max-age=3600" });
     }
     if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") {

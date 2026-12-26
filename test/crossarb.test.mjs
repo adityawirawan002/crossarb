@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import worker, {
   fetch as workerFetch,
@@ -13,6 +14,7 @@ import worker, {
   kalshiTakerFee,
   computeOpportunity,
   scorePairMatch,
+  matchMarkets,
   normalizePersonName,
   escHtml,
   escapeXml,
@@ -1992,7 +1994,7 @@ test("Dynamic 1200x630 SVG OpenGraph cards (/og/default.svg & /og/compare/<slug>
   }
 });
 
-test("POST / JSON-RPC routes to MCP and HEAD /mcp returns 200 while non-JSON POST / and GET /mcp stay 405", async () => {
+test("POST / JSON-RPC routes to MCP, GET/HEAD /mcp return discovery 200, while non-JSON POST / and PUT /mcp stay 405", async () => {
   const env = { SIGNING_SECRET: TEST_SECRET };
   const initRes = await workerFetch(
     new Request("https://arb.monis.dpdns.org/", {
@@ -2037,7 +2039,20 @@ test("POST / JSON-RPC routes to MCP and HEAD /mcp returns 200 while non-JSON POS
   assert.equal(await headMcp.text(), "");
 
   const getMcp = await workerFetch(new Request("https://arb.monis.dpdns.org/mcp", { method: "GET" }), env);
-  assert.equal(getMcp.status, 405);
+  assert.equal(getMcp.status, 200);
+  assert.equal(getMcp.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.equal(getMcp.headers.get("access-control-allow-origin"), "*");
+  const mcpMeta = await getMcp.json();
+  assert.equal(mcpMeta.ok, true);
+  assert.equal(mcpMeta.protocol, "mcp-jsonrpc-2.0");
+  assert.equal(mcpMeta.endpoint, "https://arb.monis.dpdns.org/mcp");
+  assert.equal(mcpMeta.method, "POST");
+  assert.equal(mcpMeta.serverInfo?.name, "crossarb");
+  assert.equal(mcpMeta.toolsCount, 3);
+  assert.equal(mcpMeta.tools?.length, 3);
+
+  const putMcp = await workerFetch(new Request("https://arb.monis.dpdns.org/mcp", { method: "PUT" }), env);
+  assert.equal(putMcp.status, 405);
 });
 
 test("RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json): headers, strict XML escaping, 25-item cap, fallback, and HTML <link rel=alternate>", async () => {
@@ -2165,6 +2180,130 @@ test("RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json): headers, strict XML es
         `${route} missing JSON Feed alternate link`
       );
     }
+  } finally {
+    globalThis.fetch = origFetch;
+    __resetSnapshotCache();
+  }
+});
+
+test("GET/HEAD /health and /.well-known/glama.json return 200 with CORS parity", async () => {
+  const env = { SIGNING_SECRET: TEST_SECRET };
+
+  const getHealth = await workerFetch(new Request("https://arb.monis.dpdns.org/health"), env);
+  assert.equal(getHealth.status, 200);
+  assert.equal(getHealth.headers.get("access-control-allow-origin"), "*");
+  const healthBody = await getHealth.json();
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.service, "crossarb");
+
+  const headHealth = await workerFetch(new Request("https://arb.monis.dpdns.org/health", { method: "HEAD" }), env);
+  assert.equal(headHealth.status, 200);
+  assert.equal(headHealth.headers.get("access-control-allow-origin"), "*");
+  assert.equal(await headHealth.text(), "");
+
+  const getGlama = await workerFetch(new Request("https://arb.monis.dpdns.org/.well-known/glama.json"), env);
+  assert.equal(getGlama.status, 200);
+  assert.equal(getGlama.headers.get("access-control-allow-origin"), "*");
+  const glamaBody = await getGlama.json();
+  assert.deepEqual(glamaBody.maintainers, ["adityawirawan002"]);
+
+  const headGlama = await workerFetch(new Request("https://arb.monis.dpdns.org/.well-known/glama.json", { method: "HEAD" }), env);
+  assert.equal(headGlama.status, 200);
+  assert.equal(headGlama.headers.get("access-control-allow-origin"), "*");
+  assert.equal(await headGlama.text(), "");
+});
+
+test("optimized matchMarkets preserves exact semantics under CPU budget and getSnapshot serves warm KV cache without upstream fetch", async () => {
+  const poly = [];
+  const kalshi = [];
+  const candidates = ["JD Vance", "Gavin Newsom", "Pete Buttigieg", "Marco Rubio", "Josh Shapiro", "Gretchen Whitmer"];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    poly.push({
+      venue: "polymarket", id: `p-elec-${i}`, question: `Will ${c} win the 2028 US Presidential Election?`,
+      subTitle: c, eventTitle: "2028 Election", category: "politics",
+      yesBid: 0.14, yesAsk: 0.16, noBid: 0.84, noAsk: 0.86, yesMid: 0.15,
+      volumeUsd: 500000, liquidityUsd: 50000, endTs: 1856908800, url: "https://polymarket.com"
+    });
+    kalshi.push({
+      venue: "kalshi", id: `KXPRESPERSON-28-C${i}`, seriesTicker: "KXPRESPERSON",
+      question: `Will ${c} win the 2028 US Presidential Election?`, subTitle: c, eventTitle: "2028 Election",
+      category: "politics", yesBid: 0.11, yesAsk: 0.13, noBid: 0.87, noAsk: 0.89, yesMid: 0.12,
+      volumeUsd: 400000, liquidityUsd: 40000, endTs: 1856908800, url: "https://kalshi.com"
+    });
+  }
+  for (let i = 0; i < 200; i++) {
+    poly.push({
+      venue: "polymarket", id: `p-gen-${i}`,
+      question: `Will SpaceX Starship launch Flight${i % 40} before December 2027?`,
+      subTitle: `Flight${i % 40}`, eventTitle: "Space", category: "other",
+      yesBid: 0.4, yesAsk: 0.42, noBid: 0.58, noAsk: 0.6, yesMid: 0.41,
+      volumeUsd: 50000, liquidityUsd: 5000, endTs: 1829000000, url: "https://polymarket.com"
+    });
+  }
+  for (let i = 0; i < 600; i++) {
+    kalshi.push({
+      venue: "kalshi", id: `k-gen-${i}`,
+      question: `Will SpaceX Starship launch Flight${i % 80} by December 2027?`,
+      subTitle: `Flight${i % 80}`, eventTitle: "Space", category: "other",
+      yesBid: 0.45, yesAsk: 0.47, noBid: 0.53, noAsk: 0.55, yesMid: 0.46,
+      volumeUsd: 45000, liquidityUsd: 4500, endTs: 1829000000, url: "https://kalshi.com"
+    });
+  }
+
+  const t0 = performance.now();
+  const matched = matchMarkets(poly, kalshi, 1798200000);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 150, `matchMarkets took ${elapsedMs.toFixed(2)}ms (expected <150ms)`);
+  const electionMatches = matched.filter((m) => m.matchedBy === "exact_election_candidate");
+  assert.equal(electionMatches.length, candidates.length);
+  const generalMatches = matched.filter((m) => m.matchedBy === "entity_date_overlap");
+  assert.ok(generalMatches.length >= 40, `Expected >=40 general matches, got ${generalMatches.length}`);
+
+  // Verify cold isolate serves warm CROSSARB_KV snapshot with zero upstream HTTP fetches
+  const kvMap = new Map();
+  const mockKv = {
+    async get(k) { return kvMap.get(k) ?? null; },
+    async put(k, v) { kvMap.set(k, String(v)); },
+    async delete(k) { kvMap.delete(k); },
+    async list() { return { keys: [], list_complete: true }; }
+  };
+  kvMap.set("snapshot:latest:v1", JSON.stringify({
+    fetchedAt: new Date().toISOString(),
+    elapsedMs: 12,
+    stats: {
+      generatedAt: new Date().toISOString(),
+      polymarketMarkets: 10,
+      kalshiMarkets: 10,
+      limitlessMarkets: 0,
+      matchedPairs: 1,
+      pureArbs: 1,
+      netArbs: 1,
+      divergences: 0,
+      bestGrossEdgePct: 2.1,
+      bestNetEdgePct: 1.1,
+      maxMidSpreadPct: 2.5
+    },
+    sources: { polymarket: { ok: true, markets: 10 }, kalshi: { ok: true, markets: 10 }, limitless: { ok: false, markets: 0 } },
+    opportunities: [electionMatches[0]]
+  }));
+
+  const origFetch = globalThis.fetch;
+  let upstreamCalls = 0;
+  __resetSnapshotCache();
+  globalThis.fetch = async () => {
+    upstreamCalls += 1;
+    throw new Error("Should not hit upstream when KV snapshot is warm");
+  };
+  try {
+    const res = await workerFetch(
+      new Request("https://arb.monis.dpdns.org/api/spreads"),
+      { SIGNING_SECRET: TEST_SECRET, CROSSARB_KV: mockKv }
+    );
+    assert.equal(res.status, 200);
+    assert.equal(upstreamCalls, 0, "Warm KV snapshot must serve with 0 upstream fetches");
+    const body = await res.json();
+    assert.equal(body.opportunities.length, 1);
   } finally {
     globalThis.fetch = origFetch;
     __resetSnapshotCache();
