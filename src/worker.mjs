@@ -113,6 +113,20 @@ const OG_SVG_HEADERS = {
   "cross-origin-opener-policy": "same-origin"
 };
 
+const RSS_FEED_HEADERS = {
+  "content-type": "application/rss+xml; charset=utf-8",
+  "cache-control": "public, max-age=120, s-maxage=120",
+  "access-control-allow-origin": "*",
+  "x-content-type-options": "nosniff"
+};
+
+const JSON_FEED_HEADERS = {
+  "content-type": "application/feed+json; charset=utf-8",
+  "cache-control": "public, max-age=120, s-maxage=120",
+  "access-control-allow-origin": "*",
+  "x-content-type-options": "nosniff"
+};
+
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
 /* ------------------------------------------------------------------ */
@@ -5111,6 +5125,8 @@ function renderCompareVerticalPage(vertical, snapshot, baseUrl = BASE_URL) {
   <meta name="twitter:title" content="${escHtml(vertical.headline)} | CrossArb">
   <meta name="twitter:description" content="${escHtml(vertical.description)}">
   <meta name="twitter:image" content="${escHtml(ogImageUrl)}">
+  <link rel="alternate" type="application/rss+xml" title="CrossArb Live Arbitrage RSS Feed" href="${escHtml(`${cleanBase}/feed.xml`)}">
+  <link rel="alternate" type="application/feed+json" title="CrossArb Live Arbitrage JSON Feed" href="${escHtml(`${cleanBase}/feed.json`)}">
   <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
   <script type="application/ld+json">${webPageLd}</script>
   <script type="application/ld+json">${faqLd}</script>
@@ -5211,6 +5227,8 @@ function renderCompareNotFoundPage(rawSlug, baseUrl = BASE_URL) {
   <title>Category Not Found | CrossArb</title>
   <meta name="robots" content="noindex, nofollow">
   <meta name="theme-color" content="#07090b">
+  <link rel="alternate" type="application/rss+xml" title="CrossArb Live Arbitrage RSS Feed" href="${escHtml(`${cleanBase}/feed.xml`)}">
+  <link rel="alternate" type="application/feed+json" title="CrossArb Live Arbitrage JSON Feed" href="${escHtml(`${cleanBase}/feed.json`)}">
   <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
   <style>${SEO_COMMON_CSS}</style>
 </head>
@@ -5339,6 +5357,8 @@ function renderPolymarketKalshiSeoPage(snapshot, baseUrl = BASE_URL) {
   <meta name="twitter:title" content="Polymarket vs Kalshi Arbitrage Scanner — Live Spreads | CrossArb">
   <meta name="twitter:description" content="Real-time matched Polymarket vs Kalshi markets ranked by net-of-fee Dutch-book arbitrage edge, mid-price divergence, and 1-click Sharp CLOB V2 trading.">
   <meta name="twitter:image" content="${escHtml(`${cleanBase}/og/default.svg`)}">
+  <link rel="alternate" type="application/rss+xml" title="CrossArb Live Arbitrage RSS Feed" href="${escHtml(`${cleanBase}/feed.xml`)}">
+  <link rel="alternate" type="application/feed+json" title="CrossArb Live Arbitrage JSON Feed" href="${escHtml(`${cleanBase}/feed.json`)}">
   <link rel="icon" href="${INLINE_FAVICON_DATA_URI}" type="image/svg+xml">
   <script type="application/ld+json">${ldJson}</script>
   <style>${SEO_COMMON_CSS}</style>
@@ -5637,6 +5657,211 @@ export function renderOgCompareSvg(rawSlug) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Live RSS 2.0 & JSON Feed 1.1 Syndication                            */
+/* ------------------------------------------------------------------ */
+
+export function escapeXml(value) {
+  return String(value ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function safeFeedIsoDate(raw) {
+  const ts = Date.parse(String(raw || ""));
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : new Date().toISOString();
+}
+
+function matchCompareVerticalSlug(opp) {
+  const hay = `${opp?.title || ""} ${opp?.category || ""} ${opp?.kalshi?.ticker || ""} ${opp?.polymarket?.slug || ""}`;
+  const priorityOrder = [
+    "fed-rates",
+    "bitcoin",
+    "elections",
+    "tech-ai",
+    "geopolitics",
+    "finance",
+    "sports",
+    "economics",
+    "crypto",
+    "politics"
+  ];
+  for (const slug of priorityOrder) {
+    const vertical = COMPARE_VERTICAL_MAP[slug];
+    if (vertical && vertical.keywords.test(hay)) return vertical.slug;
+  }
+  for (const vertical of COMPARE_VERTICALS) {
+    if (
+      vertical.categories.length === 1 &&
+      vertical.categories[0] !== "other" &&
+      String(opp?.category || "").toLowerCase() === vertical.categories[0]
+    ) {
+      return vertical.slug;
+    }
+  }
+  return null;
+}
+
+function buildCrossArbFeedItems(snapshot, baseUrl = BASE_URL) {
+  const cleanBase = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const fetchedIso = safeFeedIsoDate(snapshot?.fetchedAt || snapshot?.stats?.generatedAt);
+  const opps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities.slice(0, 25) : [];
+
+  if (!opps.length) {
+    const hubUrl = `${cleanBase}/polymarket-vs-kalshi-arbitrage`;
+    const fallbackText =
+      "CrossArb is actively scanning Polymarket vs Kalshi (+ Limitless Base) prediction markets for Dutch-book arbitrage spreads with exact Kalshi taker fee math ceil_cent(0.07*P*(1-P)). Live pairs are currently refreshing; execute Polymarket legs in 1 click on Sharp CLOB V2 (https://sharp.monis.dpdns.org/).";
+    return [
+      {
+        id: `crossarb:status:${fetchedIso.slice(0, 16)}`,
+        url: hubUrl,
+        title: "CrossArb Live Polymarket vs Kalshi Scanner — Refreshing Arbitrage Spreads",
+        summary: fallbackText,
+        contentText: fallbackText,
+        contentHtml: `<p>${escHtml(fallbackText)}</p><p><a href="${escHtml(hubUrl)}">Open CrossArb Spread Hub</a> &middot; <a href="https://sharp.monis.dpdns.org/">1-Click Polymarket Execution on Sharp CLOB V2</a></p>`,
+        publishedIso: fetchedIso,
+        tags: ["polymarket", "kalshi", "arbitrage", "status"]
+      }
+    ];
+  }
+
+  return opps.map((opp, index) => {
+    const verticalSlug = matchCompareVerticalSlug(opp);
+    const itemUrl = verticalSlug
+      ? `${cleanBase}/compare/${verticalSlug}`
+      : `${cleanBase}/polymarket-vs-kalshi-arbitrage`;
+    const badge = opp?.isNetArb ? "NET ARB" : opp?.isPureArb ? "GROSS ARB" : "DIVERGENCE";
+    const netEdge = Number(opp?.netEdgePct ?? 0);
+    const grossEdge = Number(opp?.grossEdgePct ?? 0);
+    const midSpread = Number(opp?.midSpreadPct ?? 0);
+    const bestCost = Number(opp?.bestCost ?? 0);
+    const fee = Number(opp?.estimatedFee ?? 0);
+    const polyMidPct = round2(Number(opp?.polymarket?.yesMid ?? 0) * 100);
+    const kalshiMidPct = round2(Number(opp?.kalshi?.yesMid ?? 0) * 100);
+    const confidencePct = Math.round(Number(opp?.matchConfidence ?? 0) * 100);
+    const ticker = String(opp?.kalshi?.ticker || "").trim();
+    const polySlug = String(opp?.polymarket?.slug || "").trim();
+    const sharpUrl = polySlug
+      ? `https://sharp.monis.dpdns.org/?slug=${encodeURIComponent(polySlug)}&src=crossarb-feed`
+      : "https://sharp.monis.dpdns.org/";
+    const direction = String(opp?.directionLabel || "Cross-venue spread");
+    const marketTitle = String(opp?.title || `Matched Market #${index + 1}`);
+    const edgeBadge = opp?.isNetArb
+      ? `Net +${netEdge.toFixed(2)}%`
+      : opp?.isPureArb
+        ? `Gross +${grossEdge.toFixed(2)}%`
+        : `Mid Spread ${midSpread.toFixed(2)}%`;
+
+    const title = `[${badge} · ${edgeBadge}] ${marketTitle} — ${direction}`;
+    const summary = `${direction}. Dutch-book cost $${bestCost.toFixed(3)} + Kalshi fee $${fee.toFixed(2)} | Gross ${grossEdge.toFixed(2)}% / Net ${netEdge.toFixed(2)}% | Mid spread ${midSpread.toFixed(2)}% (Polymarket ${polyMidPct}% vs Kalshi ${kalshiMidPct}%${ticker ? `, ${ticker}` : ""}, ${confidencePct}% match). 1-click Polymarket execution on Sharp CLOB V2: https://sharp.monis.dpdns.org/ (${sharpUrl}).`;
+    const contentHtml = `<p><strong>${escHtml(badge)}</strong> (${escHtml(edgeBadge)}): ${escHtml(direction)}.</p><p>Dutch-book cost: $${escHtml(bestCost.toFixed(3))} &middot; Kalshi taker fee: $${escHtml(fee.toFixed(2))} &middot; Gross edge: ${escHtml(grossEdge.toFixed(2))}% &middot; Net edge: ${escHtml(netEdge.toFixed(2))}% &middot; Mid spread: ${escHtml(midSpread.toFixed(2))}% (Polymarket ${escHtml(polyMidPct)}% vs Kalshi ${escHtml(kalshiMidPct)}%${ticker ? ` · ${escHtml(ticker)}` : ""}).</p><p><a href="${escHtml(itemUrl)}">Inspect on CrossArb</a> &middot; <a href="${escHtml(sharpUrl)}">1-Click Polymarket Execution on Sharp CLOB V2</a></p>`;
+
+    const tags = Array.from(
+      new Set(
+        [
+          "polymarket",
+          "kalshi",
+          String(opp?.category || "markets").toLowerCase(),
+          opp?.isNetArb ? "net-arb" : opp?.isPureArb ? "pure-arb" : "divergence",
+          verticalSlug
+        ].filter(Boolean)
+      )
+    );
+
+    const rawId = String(opp?.id || `${opp?.polymarket?.id || index}-${ticker || index}`);
+    return {
+      id: `crossarb:${rawId}`,
+      url: itemUrl,
+      externalUrl: sharpUrl,
+      title,
+      summary,
+      contentText: summary,
+      contentHtml,
+      publishedIso: fetchedIso,
+      tags
+    };
+  });
+}
+
+export function renderCrossArbRssXml(snapshot, baseUrl = BASE_URL) {
+  const cleanBase = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const feedUrl = `${cleanBase}/feed.xml`;
+  const fetchedIso = safeFeedIsoDate(snapshot?.fetchedAt || snapshot?.stats?.generatedAt);
+  const buildRfc2822 = new Date(fetchedIso).toUTCString();
+  const items = buildCrossArbFeedItems(snapshot, cleanBase);
+
+  const itemsXml = items
+    .map((item) => {
+      const pubRfc2822 = new Date(safeFeedIsoDate(item.publishedIso)).toUTCString();
+      const cats = item.tags
+        .map((t) => `      <category>${escapeXml(t)}</category>`)
+        .join("\n");
+      return [
+        "    <item>",
+        `      <title>${escapeXml(item.title)}</title>`,
+        `      <link>${escapeXml(item.url)}</link>`,
+        `      <guid isPermaLink="false">${escapeXml(item.id)}</guid>`,
+        `      <pubDate>${escapeXml(pubRfc2822)}</pubDate>`,
+        `      <description>${escapeXml(item.summary)}</description>`,
+        cats,
+        "    </item>"
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n");
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
+    "  <channel>",
+    "    <title>CrossArb — Live Polymarket vs Kalshi Arbitrage &amp; Spread Feed</title>",
+    `    <link>${escapeXml(`${cleanBase}/`)}</link>`,
+    `    <atom:link href="${escapeXml(feedUrl)}" rel="self" type="application/rss+xml"/>`,
+    "    <description>Live Polymarket vs Kalshi (+ Limitless Base) arbitrage spreads with exact Dutch-book cost, Kalshi taker fee math, and 1-click Polymarket execution on Sharp CLOB V2 (https://sharp.monis.dpdns.org/).</description>",
+    "    <language>en-us</language>",
+    `    <lastBuildDate>${escapeXml(buildRfc2822)}</lastBuildDate>`,
+    "    <ttl>2</ttl>",
+    itemsXml,
+    "  </channel>",
+    "</rss>",
+    ""
+  ].join("\n");
+}
+
+export function renderCrossArbJsonFeed(snapshot, baseUrl = BASE_URL) {
+  const cleanBase = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const items = buildCrossArbFeedItems(snapshot, cleanBase);
+
+  return {
+    version: "https://jsonfeed.org/version/1.1",
+    title: "CrossArb — Live Polymarket vs Kalshi Arbitrage & Spread Feed",
+    home_page_url: `${cleanBase}/`,
+    feed_url: `${cleanBase}/feed.json`,
+    description:
+      "Live Polymarket vs Kalshi (+ Limitless Base) arbitrage spreads with exact Dutch-book cost, Kalshi taker fee math, and 1-click Polymarket execution on Sharp CLOB V2 (https://sharp.monis.dpdns.org/).",
+    icon: `${cleanBase}/favicon.svg`,
+    favicon: `${cleanBase}/favicon.svg`,
+    language: "en-US",
+    authors: [{ name: "CrossArb", url: `${cleanBase}/` }],
+    items: items.map((item) => ({
+      id: item.id,
+      url: item.url,
+      ...(item.externalUrl ? { external_url: item.externalUrl } : {}),
+      title: item.title,
+      summary: item.summary,
+      content_text: item.contentText,
+      content_html: item.contentHtml,
+      date_published: item.publishedIso,
+      tags: item.tags
+    }))
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Router                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -5736,6 +5961,46 @@ export async function fetch(request, env = {}, ctx = {}) {
       return new Response(request.method === "HEAD" ? null : renderOgCompareSvg(rawSlug), {
         status: 200,
         headers: OG_SVG_HEADERS
+      });
+    }
+
+    if (path === "/feed.xml") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for the RSS feed.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: RSS_FEED_HEADERS });
+      }
+      let snapshot = null;
+      try {
+        snapshot = await getSnapshot(env);
+      } catch {
+        snapshot = null;
+      }
+      const baseUrl = (env?.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+      return new Response(renderCrossArbRssXml(snapshot, baseUrl), {
+        status: 200,
+        headers: RSS_FEED_HEADERS
+      });
+    }
+
+    if (path === "/feed.json") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for the JSON feed.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: JSON_FEED_HEADERS });
+      }
+      let snapshot = null;
+      try {
+        snapshot = await getSnapshot(env);
+      } catch {
+        snapshot = null;
+      }
+      const baseUrl = (env?.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+      return new Response(JSON.stringify(renderCrossArbJsonFeed(snapshot, baseUrl), null, 2), {
+        status: 200,
+        headers: JSON_FEED_HEADERS
       });
     }
 

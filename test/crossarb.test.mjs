@@ -15,6 +15,9 @@ import worker, {
   scorePairMatch,
   normalizePersonName,
   escHtml,
+  escapeXml,
+  renderCrossArbRssXml,
+  renderCrossArbJsonFeed,
   __resetMemoryStore,
   __resetSnapshotCache,
   resetX402FeePayerCache
@@ -2035,4 +2038,135 @@ test("POST / JSON-RPC routes to MCP and HEAD /mcp returns 200 while non-JSON POS
 
   const getMcp = await workerFetch(new Request("https://arb.monis.dpdns.org/mcp", { method: "GET" }), env);
   assert.equal(getMcp.status, 405);
+});
+
+test("RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json): headers, strict XML escaping, 25-item cap, fallback, and HTML <link rel=alternate>", async () => {
+  // 1. Strict XML entity escaping for all 5 XML entities + control characters
+  assert.equal(
+    escapeXml(`A & B <tag> "quoted" 'single'\u0007`),
+    "A &amp; B &lt;tag&gt; &quot;quoted&quot; &apos;single&apos;"
+  );
+
+  // 2. Populated snapshot (>25 items capped to 25, strict XML escaping, /compare/<slug> + Sharp CLOB V2 mention)
+  const syntheticOpps = Array.from({ length: 30 }, (_, i) => ({
+    id: `opp-${i}`,
+    title:
+      i === 0
+        ? `Will Fed cut <rates> & "hold" '2026'?`
+        : i === 1
+          ? `Will snowfall exceed 10 inches in Denver?`
+          : `Election Market #${i}`,
+    category: i === 0 ? "macro" : "other",
+    directionLabel: "Buy Kalshi YES + Poly NO",
+    isNetArb: i < 5,
+    isPureArb: i < 10,
+    isDivergence: i >= 10,
+    bestCost: 0.962,
+    estimatedFee: 0.02,
+    grossEdgePct: 3.95,
+    netEdgePct: 1.87,
+    midSpreadPct: 4.1,
+    matchConfidence: 0.95,
+    polymarket: {
+      id: `poly-${i}`,
+      slug: i === 0 ? "fed-rate-cut-2026" : `market-${i}`,
+      yesMid: 0.54
+    },
+    kalshi: {
+      ticker: i === 0 ? "KXFED-26" : `KXOTHER-${i}`,
+      yesMid: 0.50
+    }
+  }));
+  const syntheticSnapshot = {
+    fetchedAt: "2026-12-25T20:00:00.000Z",
+    opportunities: syntheticOpps
+  };
+
+  const xml = renderCrossArbRssXml(syntheticSnapshot, "https://arb.monis.dpdns.org");
+  assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.ok(xml.includes('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">'));
+  assert.ok(
+    xml.includes('<atom:link href="https://arb.monis.dpdns.org/feed.xml" rel="self" type="application/rss+xml"/>')
+  );
+  const itemMatches = xml.match(/<item>/g) || [];
+  assert.equal(itemMatches.length, 25, "RSS feed must cap at 25 items");
+  assert.ok(xml.includes("Will Fed cut &lt;rates&gt; &amp; &quot;hold&quot; &apos;2026&apos;?"));
+  assert.ok(!xml.includes("<rates>"), "Raw unescaped XML tag leaked into RSS");
+  assert.ok(xml.includes("https://arb.monis.dpdns.org/compare/fed-rates"));
+  assert.ok(xml.includes("https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage"));
+  assert.ok(xml.includes("https://sharp.monis.dpdns.org/"));
+
+  const feedJson = renderCrossArbJsonFeed(syntheticSnapshot, "https://arb.monis.dpdns.org");
+  assert.equal(feedJson.version, "https://jsonfeed.org/version/1.1");
+  assert.equal(feedJson.feed_url, "https://arb.monis.dpdns.org/feed.json");
+  assert.equal(feedJson.home_page_url, "https://arb.monis.dpdns.org/");
+  assert.equal(feedJson.items.length, 25, "JSON Feed must cap at 25 items");
+  assert.ok(feedJson.items[0].content_text.includes("https://sharp.monis.dpdns.org/"));
+  assert.equal(feedJson.items[0].url, "https://arb.monis.dpdns.org/compare/fed-rates");
+
+  // 3. HTTP GET, HEAD, 405, and graceful upstream failure fallback (never 500)
+  const env = { SIGNING_SECRET: TEST_SECRET };
+  const origFetch = globalThis.fetch;
+  __resetSnapshotCache();
+  globalThis.fetch = async () => {
+    throw new Error("Simulated upstream outage");
+  };
+  try {
+    const rssRes = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.xml"), env);
+    assert.equal(rssRes.status, 200);
+    assert.equal(rssRes.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+    assert.equal(rssRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(rssRes.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+    const rssBody = await rssRes.text();
+    assert.equal((rssBody.match(/<item>/g) || []).length, 1, "Fallback RSS must still include 1 item");
+    assert.ok(rssBody.includes("https://arb.monis.dpdns.org/polymarket-vs-kalshi-arbitrage"));
+    assert.ok(rssBody.includes("https://sharp.monis.dpdns.org/"));
+
+    const headRss = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.xml", { method: "HEAD" }), env);
+    assert.equal(headRss.status, 200);
+    assert.equal(headRss.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+    assert.equal(headRss.headers.get("access-control-allow-origin"), "*");
+    assert.equal(headRss.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+    assert.equal(await headRss.text(), "");
+
+    const jsonRes = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.json"), env);
+    assert.equal(jsonRes.status, 200);
+    assert.equal(jsonRes.headers.get("content-type"), "application/feed+json; charset=utf-8");
+    assert.equal(jsonRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(jsonRes.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+    const jsonBody = await jsonRes.json();
+    assert.equal(jsonBody.version, "https://jsonfeed.org/version/1.1");
+    assert.equal(jsonBody.items.length, 1, "Fallback JSON Feed must still include 1 item");
+    assert.ok(jsonBody.items[0].content_text.includes("https://sharp.monis.dpdns.org/"));
+
+    const headJson = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.json", { method: "HEAD" }), env);
+    assert.equal(headJson.status, 200);
+    assert.equal(headJson.headers.get("content-type"), "application/feed+json; charset=utf-8");
+    assert.equal(headJson.headers.get("access-control-allow-origin"), "*");
+    assert.equal(headJson.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+    assert.equal(await headJson.text(), "");
+
+    const postRss = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.xml", { method: "POST" }), env);
+    assert.equal(postRss.status, 405);
+    const postJson = await workerFetch(new Request("https://arb.monis.dpdns.org/feed.json", { method: "POST" }), env);
+    assert.equal(postJson.status, 405);
+
+    // 4. HTML <link rel="alternate"> discovery tags on /, /polymarket-vs-kalshi-arbitrage, and /compare/<slug>
+    for (const route of ["/", "/polymarket-vs-kalshi-arbitrage", "/compare/fed-rates", "/compare/crypto"]) {
+      const html = await (await workerFetch(new Request(`https://arb.monis.dpdns.org${route}`), env)).text();
+      assert.ok(
+        html.includes('rel="alternate" type="application/rss+xml"') &&
+          html.includes('href="https://arb.monis.dpdns.org/feed.xml"'),
+        `${route} missing RSS alternate link`
+      );
+      assert.ok(
+        html.includes('rel="alternate" type="application/feed+json"') &&
+          html.includes('href="https://arb.monis.dpdns.org/feed.json"'),
+        `${route} missing JSON Feed alternate link`
+      );
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    __resetSnapshotCache();
+  }
 });
