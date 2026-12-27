@@ -2186,6 +2186,83 @@ test("RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json): headers, strict XML es
   }
 });
 
+test("Wave 43B MCP actionable deep-links on get_cross_venue_arbs and search_matched_markets", async () => {
+  const poly = makePolyMarket({
+    id: "pm-43b",
+    slug: "fed-rate-cut-july-2027",
+    question: "Will the Fed cut rates in July 2027?",
+    yesAsk: 0.44,
+    noAsk: 0.56
+  });
+  const kalshi = makeKalshiMarket({
+    id: "KXFED-27JUL-CUT",
+    question: "Will the Fed cut rates in July 2027?",
+    yesAsk: 0.41,
+    noAsk: 0.59
+  });
+  const opp = computeOpportunity(poly, kalshi, { matchConfidence: 95, matchedBy: "fed_exact", reason: "test" });
+  const matched = opp ? [opp] : [];
+  assert.ok(matched.length >= 1);
+
+  const mockKv = createMockKv();
+  await mockKv.put(
+    "snapshot:latest:v1",
+    JSON.stringify({
+      fetchedAt: new Date().toISOString(),
+      degraded: false,
+      stats: {
+        polymarketMarkets: 1,
+        kalshiMarkets: 1,
+        limitlessMarkets: 0,
+        matchedPairs: matched.length,
+        pureArbs: 0,
+        netArbs: 0,
+        divergences: matched.length,
+        bestGrossEdgePct: 0,
+        bestNetEdgePct: 0,
+        maxMidSpreadPct: 3
+      },
+      sources: { polymarket: { ok: true, markets: 1 }, kalshi: { ok: true, markets: 1 }, limitless: { ok: false, markets: 0 } },
+      opportunities: matched
+    })
+  );
+
+  __resetSnapshotCache();
+  const env = { SIGNING_SECRET: TEST_SECRET, CROSSARB_KV: mockKv };
+  const callMcp = async (id, name, args) => {
+    const res = await workerFetch(
+      new Request("https://arb.monis.dpdns.org/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()).result.structuredContent;
+  };
+
+  try {
+    const arbs = await callMcp(431, "get_cross_venue_arbs", { limit: 5 });
+    assert.equal(arbs.scannerUrl, "https://arb.monis.dpdns.org/");
+    assert.equal(arbs.polymarketTerminalUrl, "https://sharp.monis.dpdns.org/");
+    assert.equal(
+      arbs.opportunities[0].tradePolymarketUrl,
+      "https://sharp.monis.dpdns.org/?slug=fed-rate-cut-july-2027"
+    );
+
+    const searched = await callMcp(432, "search_matched_markets", { query: "July" });
+    assert.equal(searched.scannerUrl, "https://arb.monis.dpdns.org/");
+    assert.equal(searched.polymarketTerminalUrl, "https://sharp.monis.dpdns.org/");
+    assert.equal(
+      searched.opportunities[0].tradePolymarketUrl,
+      "https://sharp.monis.dpdns.org/?slug=fed-rate-cut-july-2027"
+    );
+  } finally {
+    __resetSnapshotCache();
+  }
+});
+
 test("GET/HEAD /health and /.well-known/glama.json return 200 with CORS parity", async () => {
   const env = { SIGNING_SECRET: TEST_SECRET };
 

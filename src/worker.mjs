@@ -4695,14 +4695,18 @@ async function mcpHandle(message, request, env, ctx = null) {
       const limit = intParam(args.limit, 10, 1, 10);
       const filterParams = new URLSearchParams();
       if (args.tab) filterParams.set("tab", String(args.tab));
-      const opps = filterOpportunities(snapshot.opportunities, filterParams).slice(0, limit);
+      const opps = filterOpportunities(snapshot.opportunities, filterParams)
+        .slice(0, limit)
+        .map(enrichCrossArbMcpItem);
       return mcpOk(
         id,
         mcpToolResult({
           tier: "free",
           count: opps.length,
           stats: snapshot.stats,
-          opportunities: opps
+          opportunities: opps,
+          scannerUrl: CROSSARB_SCANNER_URL,
+          polymarketTerminalUrl: CROSSARB_POLYMARKET_TERMINAL_URL
         })
       );
     }
@@ -4714,7 +4718,9 @@ async function mcpHandle(message, request, env, ctx = null) {
       }
       const limit = intParam(args.limit, 10, 1, 10);
       const filterParams = new URLSearchParams({ query });
-      const opps = filterOpportunities(snapshot.opportunities, filterParams).slice(0, limit);
+      const opps = filterOpportunities(snapshot.opportunities, filterParams)
+        .slice(0, limit)
+        .map(enrichCrossArbMcpItem);
       return mcpOk(
         id,
         mcpToolResult({
@@ -4722,7 +4728,9 @@ async function mcpHandle(message, request, env, ctx = null) {
           query,
           count: opps.length,
           stats: snapshot.stats,
-          opportunities: opps
+          opportunities: opps,
+          scannerUrl: CROSSARB_SCANNER_URL,
+          polymarketTerminalUrl: CROSSARB_POLYMARKET_TERMINAL_URL
         })
       );
     }
@@ -4801,6 +4809,19 @@ async function isRootJsonRpcPost(request) {
   } catch {
     return false;
   }
+}
+
+const CROSSARB_SCANNER_URL = "https://arb.monis.dpdns.org/";
+const CROSSARB_POLYMARKET_TERMINAL_URL = "https://sharp.monis.dpdns.org/";
+
+function enrichCrossArbMcpItem(item) {
+  if (!item || typeof item !== "object") return item;
+  const slug = String(item.polymarketSlug || item.polySlug || item.slug || item.polymarket?.slug || "").trim();
+  if (!slug) return item;
+  return {
+    ...item,
+    tradePolymarketUrl: `https://sharp.monis.dpdns.org/?slug=${encodeURIComponent(slug)}`
+  };
 }
 
 async function handleMcp(request, env, ctx = null) {
