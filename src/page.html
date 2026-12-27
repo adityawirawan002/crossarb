@@ -255,12 +255,12 @@
     .sec-title{font-family:var(--serif);font-size:32px;font-weight:400;margin:0;letter-spacing:-.02em}
     .sec-sub{color:var(--muted);font-size:13.5px;margin:6px 0 0}
     .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
-    .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;min-width:0}
     .card h3{margin:0 0 8px;font-family:var(--serif);font-size:22px;font-weight:400}
     .card p{margin:0 0 14px;color:var(--muted);font-size:13.5px;line-height:1.6}
     pre{
       margin:0;padding:13px 14px;border-radius:10px;background:#080a0d;border:1px solid var(--line);
-      font-family:var(--mono);font-size:11.5px;color:#d6dde8;overflow-x:auto;line-height:1.55;
+      font-family:var(--mono);font-size:11.5px;color:#d6dde8;overflow-x:auto;max-width:100%;line-height:1.55;
     }
 
     /* Alerts Form */
@@ -319,18 +319,19 @@
     /* Responsive (Mobile 390px & Tablet) */
     @media (max-width: 960px){
       .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-      .two-col,.plan-grid,.form-grid{grid-template-columns:1fr}
+      .two-col,.plan-grid,.form-grid{grid-template-columns:minmax(0,1fr)}
       .nav{display:none}
     }
     @media (max-width: 560px){
       .wrap,.topbar-in{padding-left:14px;padding-right:14px}
       .hero{padding:36px 0 22px}
       .live-pill{display:none}
-      .stats-grid{grid-template-columns:1fr 1fr;gap:9px}
+      .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
       .stat-v{font-size:20px}
       .input.search{width:100%}
       .filters{width:100%}
       .controls{padding:13px}
+      .hero-actions .btn{white-space:normal;max-width:100%;text-align:center}
     }
   </style>
 </head>
