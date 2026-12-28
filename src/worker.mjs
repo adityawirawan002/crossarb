@@ -2304,22 +2304,21 @@ async function getSnapshot(env = {}, ctx = null) {
     return snapshotCache.data;
   }
 
-  // Cold isolates read the warm KV snapshot populated by cron/recent isolates
-  // before triggering a 17-upstream live fetch, keeping p99 CPU near ~1ms.
+  // When CROSSARB_KV is bound, the */3 cron owns the 17-upstream live refresh
+  // under the cron CPU budget. HTTP isolates serve KV snapshots <= 4 min old
+  // directly (~1ms CPU) without scheduling ctx.waitUntil(loadSnapshot), which
+  // previously tripped the 50ms HTTP Worker CPU cap (exceededResources).
   if (!snapshotCache.promise && isKvBound(env)) {
     const kvSnap = await readKvSnapshot(env);
     if (kvSnap) {
-      const kvFreshWindowMs = Math.max(ttlMs, 180_000);
+      const kvFreshWindowMs = Math.max(ttlMs, 240_000);
       snapshotCache = {
-        at: kvSnap.fetchedAtMs,
+        at: nowMs,
         data: kvSnap.data,
         promise: null,
         lastKvWriteAt: Math.max(snapshotCache.lastKvWriteAt, kvSnap.fetchedAtMs)
       };
       if (kvSnap.ageMs < kvFreshWindowMs) {
-        if (kvSnap.ageMs >= ttlMs && ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(refreshSnapshotInFlight(env).catch(() => {}));
-        }
         return kvSnap.data;
       }
       if (ctx && typeof ctx.waitUntil === "function") {

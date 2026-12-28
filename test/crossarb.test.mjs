@@ -2381,6 +2381,22 @@ test("optimized matchMarkets preserves exact semantics under CPU budget and getS
     assert.equal(upstreamCalls, 0, "Warm KV snapshot must serve with 0 upstream fetches");
     const body = await res.json();
     assert.equal(body.opportunities.length, 1);
+
+    // Also verify a 120s-old cron KV snapshot (within 4m cron window, > 45s mem TTL)
+    // does NOT schedule ctx.waitUntil(refreshSnapshotInFlight) on HTTP requests.
+    const agedSnap = JSON.parse(kvMap.get("snapshot:latest:v1"));
+    agedSnap.fetchedAt = new Date(Date.now() - 120_000).toISOString();
+    kvMap.set("snapshot:latest:v1", JSON.stringify(agedSnap));
+    __resetSnapshotCache();
+    let waitUntilCalls = 0;
+    const res2 = await workerFetch(
+      new Request("https://arb.monis.dpdns.org/api/spreads"),
+      { SIGNING_SECRET: TEST_SECRET, CROSSARB_KV: mockKv },
+      { waitUntil() { waitUntilCalls += 1; } }
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(waitUntilCalls, 0, "KV snapshot within 4m cron window must not trigger HTTP background refresh");
+    assert.equal(upstreamCalls, 0, "KV snapshot within 4m cron window must trigger 0 upstream fetches");
   } finally {
     globalThis.fetch = origFetch;
     __resetSnapshotCache();

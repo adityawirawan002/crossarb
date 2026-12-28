@@ -1,12 +1,12 @@
 {
   "name": "crossarb",
   "version": "1.0.0",
-  "builtAt": "2026-12-26T02:09:43.057Z",
-  "bytes": 324251,
-  "kib": 316.7,
-  "sha256": "fd728fd1f91dd9d32e4cec39986a691d887d06a8551ca44682d1970d6451b4a2",
+  "builtAt": "2026-12-28T16:41:07.193Z",
+  "bytes": 325163,
+  "kib": 317.5,
+  "sha256": "823cd855c10aebf9094c4f59ce928bdb0d62c9754ad8857be711f5ffed5d8e8e",
   "exportsFetch": true,
   "exportsScheduled": true,
   "zeroRuntimeDependencies": true,
-  "pageHtmlBytes": 75607
+  "pageHtmlBytes": 75738
 }
